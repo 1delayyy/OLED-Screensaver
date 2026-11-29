@@ -34,7 +34,7 @@ except Exception:
     pystray = None
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -63,7 +63,7 @@ DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "schedule_enabled": False, "schedule_mode": "different", "schedule_start": "22:00",
             "schedule_end": "07:00", "schedule_minutes": 5, "black_all_screens": False,
             "update_url": "", "update_check_startup": False,
-            "watch_wallpaper": True, "panel_type": "auto", "display_model": ""}
+            "watch_wallpaper": True, "panel_type": "auto", "display_model": "", "display_model_target": "", "black_screen": ""}
 
 
 # ---------- log / one copy at a time ----------
@@ -146,7 +146,7 @@ def save_settings(s):
     SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
 
 
-PORTABLE_SKIP = {"we_dir", "window_size", "display", "restore_choice", "restore_mode", "display_model"}  # specific to one PC
+PORTABLE_SKIP = {"we_dir", "window_size", "display", "restore_choice", "restore_mode", "display_model", "display_model_target", "black_screen"}  # specific to one PC
 RANGES = {"minutes": (1, 10), "sleep_minutes": (1, 240), "ui_scale": (70, 200), "taskbar_opacity": (0, 100),
           "taskbar_fade_level": (5, 100), "fade_seconds": (1, 10), "schedule_minutes": (1, 60)}
 CHOICES = {"schedule_mode": ("different", "only"), "panel_type": ("auto", "oled", "lcd")}
@@ -431,8 +431,15 @@ def list_monitors():
     return result
 
 
-def monitor_label(m, number):
-    return f"Display {number}: {m['w']}x{m['h']}" + (" (primary)" if m["primary"] else "")
+def display_number(m, fallback):
+    """Windows' own number for a display - the n in DISPLAYn, which Settings shows as 'Display n'."""
+    match = re.search(r"(?i)DISPLAY(\d+)", str(m.get("device", "")))
+    return int(match.group(1)) if match else fallback
+
+
+def monitor_label(m, number, name=""):
+    shown = f"Display {number}: " + (f"{name}, " if name else "") + f"{m['w']}x{m['h']}"
+    return shown + (" (primary)" if m["primary"] else "")
 
 
 def exe_name(pid):
@@ -965,7 +972,7 @@ def screen_selectors(we_dir):
     for e in read_entries(we_dir):
         m = re.search(r"(?i)monitor\s*(\d+)$", e["key"])
         selector = int(m.group(1)) if m else (e["key"] or None)
-        screens.append({"selector": selector, "file": e["file"], "title": e["title"]})
+        screens.append({"selector": selector, "file": e["file"], "title": e["title"], "key": e["key"]})
     return screens
 
 
@@ -1115,14 +1122,15 @@ MODEL_FAMILIES = [("Dell", r"^AW\d{4}"), ("MSI", r"^(MPG|MAG|MD)\d{2,3}"), ("ASU
 # Model numbers (upper case, no spaces or dashes) of monitors known to use OLED / QD-OLED panels.
 OLED_MODELS = {
     "ASUS": ("PG32UCDM", "PG32UCDP", "PG27UCWM", "PG34WCDN", "PG259QWS", "PG27AQDM", "PG27AQDP", "PG34WCDM",
-             "PG49WCD", "PG27UCDM", "XG27AQDMG"),
+             "PG39WCDM", "PG49WCD", "PG27UCDM", "XG27AQDMG", "XG27ACDMS", "XG27ACDNG", "PG42UQ", "PG48UQ", "PA32DC",
+             "PA32UCDM"),
     "LG": ("27GR95QE", "45GR95QE", "32GS95UE", "39GS95QE", "34GS95QE", "39GX950B", "34GX90SB", "32GX870B",
            "45GX950A"),
     "Samsung": ("G80SD", "G81SF", "G60SD", "G61SD", "G85SB", "G95SC", "G93SC"),
     "Dell": ("AW3423DW", "AW3423DWF", "AW3225QF", "AW2725DF", "AW3425DW", "AW3425DWM", "AW2725Q", "AW3426DW",
              "AW3926QW"),
-    "MSI": ("MPG321URX", "MPG271QRX", "MPG341CQR", "MPG491CQP", "MPG272URX", "MPG322UR", "MPG271QR", "MAG271QPX",
-            "MAG341CQP", "MAG321UPX"),
+    "MSI": ("MPG321URX", "MPG271QRX", "MPG341CQR", "MPG341CQPX", "MPG491CQP", "MPG272URX", "MPG322UR", "MPG271QR",
+            "MAG271QPX", "MAG341CQP", "MAG321UPX"),
     "Philips": ("27M2N8500", "34M2C8600", "49M2C8900", "27M4N8500V"),
     "Gigabyte": ("FO27Q3", "FO27Q5P", "FO32U2", "FO32U2P", "FO48U", "MO27Q28", "MO34WQC2"),
     "AOC": ("AG276QZD", "AG456UCZD", "AG326UD"),
@@ -1228,6 +1236,9 @@ OSD_GUIDE = {
                            "OLED Care > Status shows how long the screen has been used."],
                  "note": "From the AORUS FO32U2, FO32U2P and FO27Q3 user guide; other models can differ."},
 }
+# Naming patterns that give an OLED away: ASUS names OLED monitors like PG27AQDM, XG27ACDMS or PG32UCDM
+# (the 'CD' / 'QD' before the last letters), which its LCD monitors don't use.
+OLED_PATTERNS = [("ASUS", r"^(PG|XG|VG|PA)\d{2}[A-Z]{1,2}[CQ]D[A-Z]{0,3}$")]
 GENERIC_OLED_TIPS = [
     "In the monitor's own menu, look for a section called OLED Care, Panel Care, OLED Panel Maintenance or Screen "
     "Maintenance.",
@@ -1253,7 +1264,7 @@ def parse_edid(data):
     info = {"brand_code": brand_code, "brand": PNP_BRANDS.get(brand_code, ""), "name": "", "serial_text": "",
             "product_code": data[10] | (data[11] << 8), "serial": int.from_bytes(data[12:16], "little"),
             "week": data[16], "year": 1990 + data[17], "width_cm": data[21], "height_cm": data[22],
-            "width_px": None, "height_px": None, "hz": None}
+            "width_px": None, "height_px": None, "hz": None, "hdr_min": None, "hdr_max": None}
     timing_hz = range_hz = None
     for offset in (54, 72, 90, 108):
         block = data[offset: offset + 18]
@@ -1278,6 +1289,20 @@ def parse_edid(data):
                     timing_hz = round(clock / total)
     # the basic block can't describe e.g. 4K at 240 Hz, so trust whichever of the two numbers is higher
     info["hz"] = max([hz for hz in (timing_hz, range_hz) if hz] or [None])
+    # extension blocks: the HDR block states the darkest and brightest picture the monitor aims for. OLED screens
+    # say "almost zero" for the darkest, which LCDs can't.
+    for ext in range(128, len(data) - 127, 128):
+        block = data[ext: ext + 128]
+        if block[0] != 0x02 or block[2] < 4:  # not a CTA-861 extension
+            continue
+        i, end = 4, min(block[2], 127)
+        while i < end:
+            tag, length = block[i] >> 5, block[i] & 0x1F
+            payload = block[i + 1: i + 1 + length]
+            if tag == 7 and len(payload) >= 6 and payload[0] == 6 and payload[3] and payload[5]:
+                info["hdr_max"] = 50 * 2 ** (payload[3] / 32)
+                info["hdr_min"] = info["hdr_max"] * (payload[5] / 255) ** 2 / 100
+            i += 1 + length
     return info
 
 
@@ -1291,32 +1316,39 @@ user32.EnumDisplayDevicesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.
 user32.EnumDisplayDevicesW.restype = wintypes.BOOL
 
 
-def active_monitor_ids():
-    """Windows' ids of the monitors that are switched on right now, e.g. 'MONITOR\\GSM5B09\\{guid}\\0004'."""
-    ids = []
-    adapter_index = 0
-    while True:
+def _active_monitors():
+    """[(display name like '\\\\.\\DISPLAY2', monitor id), ...] for the monitors that are switched on right now."""
+    pairs = []
+    for adapter_index in range(64):  # bounded, so a misbehaving driver can never make this loop forever
         adapter = DISPLAY_DEVICEW()
         adapter.cb = ctypes.sizeof(adapter)
         if not user32.EnumDisplayDevicesW(None, adapter_index, ctypes.byref(adapter), 0):
             break
-        adapter_index += 1
         if not adapter.StateFlags & 1:  # not attached to the desktop
             continue
-        monitor_index = 0
-        while True:
+        for monitor_index in range(16):
             monitor = DISPLAY_DEVICEW()
             monitor.cb = ctypes.sizeof(monitor)
             if not user32.EnumDisplayDevicesW(adapter.DeviceName, monitor_index, ctypes.byref(monitor), 0):
                 break
-            monitor_index += 1
             if monitor.StateFlags & 1:  # active
-                ids.append(monitor.DeviceID)
-    return ids
+                pairs.append((adapter.DeviceName, monitor.DeviceID))
+    return pairs
+
+
+def active_monitor_ids():
+    """Windows' ids of the monitors that are switched on right now, e.g. 'MONITOR\\GSM5B09\\{guid}\\0004'."""
+    return [device_id for _, device_id in _active_monitors()]
+
+
+def active_monitor_map():
+    """{monitor id: display name such as '\\\\.\\DISPLAY2'} - ties each monitor to its Windows display."""
+    return {device_id: name for name, device_id in _active_monitors()}
 
 
 def read_display_edids():
-    """The parsed EDID of every monitor that is connected and switched on right now."""
+    """The monitors that are connected and switched on right now, with their brand and model (from the monitor's
+    own EDID data) matched to Windows' display number, real resolution and main-screen flag. Sorted by display number."""
     try:
         import winreg
     except ImportError:
@@ -1326,6 +1358,7 @@ def read_display_edids():
         m = re.match(r"MONITOR\\([^\\]+)\\(.+)$", device_id, re.I)
         if m:
             wanted[(m.group(1).upper(), m.group(2).lower())] = device_id
+    names = active_monitor_map()
     found, seen = [], set()
     try:
         root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\DISPLAY")
@@ -1354,7 +1387,8 @@ def read_display_edids():
                     try:
                         with winreg.OpenKey(model, instance) as inst:
                             driver = str(winreg.QueryValueEx(inst, "Driver")[0]).lower()
-                        if wanted and (model_key.upper(), driver) not in wanted:
+                        device_id = wanted.get((model_key.upper(), driver))
+                        if wanted and device_id is None:
                             continue  # a monitor that was connected once but isn't now
                         with winreg.OpenKey(model, instance + "\\Device Parameters") as params:
                             edid = winreg.QueryValueEx(params, "EDID")[0]
@@ -1363,7 +1397,17 @@ def read_display_edids():
                     info = parse_edid(edid)
                     if info and (info["brand_code"], info["product_code"], info["serial"]) not in seen:
                         seen.add((info["brand_code"], info["product_code"], info["serial"]))
+                        info["gdi"] = names.get(device_id, "") if device_id else ""
                         found.append(info)
+    screens = {str(m.get("device", "")).lower(): m for m in list_monitors()}
+    for info in found:  # use what Windows really shows (the EDID's 'preferred mode' is often not the current one)
+        screen = screens.get(info.get("gdi", "").lower())
+        match = re.search(r"(?i)DISPLAY(\d+)", info.get("gdi", ""))
+        info["number"] = int(match.group(1)) if match else None
+        info["primary"] = bool(screen and screen["primary"])
+        if screen:
+            info["width_px"], info["height_px"] = screen["w"], screen["h"]
+    found.sort(key=lambda d: (d["number"] is None, d["number"] or 0))
     return found
 
 
@@ -1403,7 +1447,8 @@ def classify_panel(info, model_text, mode="auto"):
         return "oled", "you said it is an OLED"
     if mode == "lcd":
         return "lcd", "you said it is an LCD"
-    model = _norm(model_text or info.get("name", ""))
+    text = model_text or info.get("name", "")
+    model = _norm(text)
     if "OLED" in model:
         return "oled", "its name says OLED"
     brand = info.get("brand", "")
@@ -1411,7 +1456,19 @@ def classify_panel(info, model_text, mode="auto"):
         for fragment in OLED_MODELS.get(owner, ()):
             if _norm(fragment) in model:
                 return "oled", f"{fragment} is a known OLED model"
-    return "unknown", "it isn't in my list of OLED models"
+    for owner, pattern in OLED_PATTERNS:
+        if brand in ("", owner):
+            for word in re.findall(r"[A-Z0-9]+", str(text).upper()):
+                if re.match(pattern, word):
+                    return "oled", f"{word} follows {owner}'s naming for OLED monitors"
+    hdr_min = info.get("hdr_min")
+    if hdr_min is not None:
+        if hdr_min <= 0.001:
+            return "oled", (f"its HDR data says its darkest picture is {hdr_min:.4f} nits - only OLED screens "
+                            "(and a few mini-LED ones) go that dark")
+        if hdr_min >= 0.01:
+            return "lcd", f"its HDR data says its darkest picture is {hdr_min:.2f} nits, typical of an LCD"
+    return "unknown", "it isn't in my list of OLED models and its data doesn't say"
 
 
 def sensor_status(brand, model_text):
@@ -1462,42 +1519,60 @@ def osd_lines(brand, confirmed=True):
     return lines + [""]
 
 
-def build_display_report(displays, mode, model_override, settings, taskbar_autohide, screen_count):
+def pick_model_target(displays, target=""):
+    """Index of the display a typed model number is for: the Windows display number you chose, else the main
+    screen, else the first one."""
+    if str(target).strip().isdigit():
+        for index, display in enumerate(displays):
+            if display.get("number") == int(target):
+                return index
+    for index, display in enumerate(displays):
+        if display.get("primary"):
+            return index
+    return 0
+
+
+def build_display_report(displays, mode, model_override, settings, taskbar_autohide, screen_count, model_target=""):
     """The text shown on the Display tab."""
     typed = model_override.strip()
     if not displays and typed:  # Windows told us nothing, but you typed a model - work from that
-        displays = [{"brand_code": "", "brand": "", "name": "", "product_code": 0, "serial": 0, "year": 1990}]
+        displays = [{"brand_code": "", "brand": "", "name": "", "product_code": 0, "serial": 0, "year": 1990,
+                     "number": None, "primary": True}]
     if not displays:
         return ("I couldn't read your monitor's details from Windows.\n\n"
                 "Type the model number printed on the back of the monitor into the box above and I'll work from "
                 "that, or choose OLED or LCD in 'My screen is'.")
+    target = pick_model_target(displays, model_target)
     lines, panels = [], []
     if typed:
-        lines += [f"Using the model number you typed: {typed} (for display 1)", ""]
-    for number, original in enumerate(displays, 1):
+        lines += [f"Using the model number you typed: {typed} (for Display {displays[target].get('number') or target + 1})",
+                  ""]
+    for index, original in enumerate(displays):
         info = dict(original)
-        is_typed = number == 1 and bool(typed)
+        number = info.get("number") or index + 1
+        is_typed = bool(typed) and index == target
         model_text = typed if is_typed else info.get("name", "")
         source = ""
         if is_typed:
             brand = identify_brand(typed, info.get("brand", ""))
             if brand and brand != info.get("brand", ""):
-                source = f" - brand worked out from the model number you typed"
+                source = " - brand worked out from the model number you typed"
             info["brand"] = brand
         panel, why = classify_panel(info, model_text, mode)
         panels.append((number, info, model_text, panel, is_typed))
         details = []
         if info.get("width_px"):
-            details.append(f"{info['width_px']}x{info['height_px']}" + (f" at {info['hz']} Hz" if info.get("hz") else ""))
+            details.append(f"{info['width_px']}x{info['height_px']}" + (f", up to {info['hz']} Hz" if info.get("hz") else ""))
         if info.get("width_cm") and info.get("height_cm"):
             details.append(f"{(info['width_cm'] ** 2 + info['height_cm'] ** 2) ** 0.5 / 2.54:.0f} inch")
         if info.get("year", 1990) > 1990:
             details.append(f"made {info['year']}")
-        lines.append(f"DISPLAY {number}: {display_title(info, model_text)}{source}")
+        lines.append(f"DISPLAY {number}{' (main screen)' if info.get('primary') else ''}: "
+                     f"{display_title(info, model_text)}{source}")
         if details:
             lines.append("  " + ", ".join(details))
         label = {"oled": "OLED - can suffer burn-in", "lcd": "LCD - doesn't suffer burn-in",
-                 "unknown": "can't confirm it is OLED"}[panel]
+                 "unknown": "probably LCD"}[panel]
         lines.append(f"  Screen type: {label} ({why})")
         lines.append("")
     kinds = {p[3] for p in panels}
@@ -1511,9 +1586,10 @@ def build_display_report(displays, mode, model_override, settings, taskbar_autoh
                   recommended_items(settings, taskbar_autohide, screen_count)]
         lines += ["  Press 'Apply recommended settings' to switch the missing ones on.", ""]
     elif "unknown" in kinds and not typed:
-        lines += ["I can't tell from the monitor's name whether it is OLED. Most monitors are LCD, and LCD screens "
-                  "don't suffer burn-in. If yours is OLED, choose that in 'My screen is' (or type the model number "
-                  "from the back of the monitor above) and I'll show the recommendations and the menu steps.", ""]
+        lines += ["These look like LCD screens: they aren't in my list of OLED models and their data doesn't say "
+                  "otherwise. LCD screens don't suffer burn-in. If one of them IS an OLED, choose 'OLED or QD-OLED' "
+                  "in 'My screen is' (or type its model number above) and I'll show the recommendations and the "
+                  "menu steps.", ""]
     elif "unknown" in kinds:
         lines += ["I can't confirm from the model number that this is an OLED monitor (most monitors are LCD, and LCD "
                   "screens don't suffer burn-in). If it is OLED, choose 'OLED or QD-OLED' in 'My screen is' to see "
@@ -1633,6 +1709,11 @@ class App:
         root.title("OLED Screensaver")
         root.resizable(True, True)
         root.protocol("WM_DELETE_WINDOW", self.hide_window)  # X = hide, Quit button = exit
+        try:
+            self._displays = read_display_edids()
+            self._displays_loaded = True
+        except Exception:
+            log_error("detecting the monitors")
         self.build_ui()
         self.apply_scale()
         self.refit()
@@ -1751,16 +1832,27 @@ class App:
 
         # ----- While black tab -----
         ttk.Label(display_tab, text="Minimise windows on:").pack(anchor="w")
-        self.display_options = [("all", "All displays")] + [
-            (m["device"], monitor_label(m, i + 1)) for i, m in enumerate(list_monitors())]
-        device, label = next((o for o in self.display_options if o[0] == self.s["display"]),
-                             self.display_options[0])
+        self.display_options = self.minimise_options()
+        device, label = next((o for o in self.display_options if o[0] == self.s["display"]), self.display_options[0])
         self.s["display"] = device
         self.display_var = tk.StringVar(value=label)
         combo = ttk.Combobox(display_tab, textvariable=self.display_var, state="readonly",
                              values=[lbl for _, lbl in self.display_options])
         combo.pack(fill="x")
         combo.bind("<<ComboboxSelected>>", lambda e: self.on_change())
+        self.combo = combo  # the display drop-down; refresh_display_choices() and the theme both need it
+        ttk.Label(display_tab, text="Go black on:").pack(anchor="w", pady=(8, 0))
+        self.all_var = tk.BooleanVar(value=self.s["black_all_screens"])
+        self.black_screen_var = tk.StringVar(value=self.s["black_screen"])
+        self._black_options = self.black_screen_options()
+        self.black_var = tk.StringVar(value="")
+        self.black_combo = ttk.Combobox(display_tab, textvariable=self.black_var, state="readonly",
+                                        values=[lbl for _, lbl in self._black_options])
+        self.black_combo.pack(fill="x")
+        self.black_combo.bind("<<ComboboxSelected>>", lambda e: self.on_black_choice())
+        self.black_hint = ttk.Label(display_tab, wraplength=330,
+                                    text="Press Test now (bottom of the window) to see which screen goes black.")
+        self.black_hint.pack(anchor="w")
         self.restore_win = tk.BooleanVar(value=self.s["restore_windows"])
         ttk.Checkbutton(black_tab, text="Restore windows when I come back", variable=self.restore_win,
                         command=self.on_change).pack(anchor="w", pady=(6, 0))
@@ -1769,9 +1861,6 @@ class App:
                         command=self.on_change).pack(anchor="w", pady=(4, 0))
         self.tbblack_var = tk.BooleanVar(value=self.s["taskbar_while_black"])
         ttk.Checkbutton(black_tab, text="Hide the taskbar", variable=self.tbblack_var,
-                        command=self.on_change).pack(anchor="w", pady=(4, 0))
-        self.all_var = tk.BooleanVar(value=self.s["black_all_screens"])
-        ttk.Checkbutton(display_tab, text="Black out all my screens (not just the main one)", variable=self.all_var,
                         command=self.on_change).pack(anchor="w", pady=(4, 0))
         sleep_row = ttk.Frame(black_tab)
         sleep_row.pack(anchor="w", pady=(4, 0))
@@ -1898,6 +1987,15 @@ class App:
         model_entry.bind("<Return>", lambda e: self.on_display_option())
         self.display_model_var.trace_add("write", self._model_typed)  # update while you type, no need to press Enter
         ttk.Button(model_row, text="Find instructions", command=self.on_display_option).pack(side="left")
+        target_row = ttk.Frame(display_tab)
+        target_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(target_row, text="That model is for:").pack(side="left")
+        self._target_options = [("", "Main screen")]
+        self.target_var = tk.StringVar(value="Main screen")
+        self.target_combo = ttk.Combobox(target_row, textvariable=self.target_var, state="readonly",
+                                         values=[lbl for _, lbl in self._target_options])
+        self.target_combo.pack(side="left", fill="x", expand=True, padx=6)
+        self.target_combo.bind("<<ComboboxSelected>>", lambda e: self.on_display_option())
         text_holder = ttk.Frame(display_tab)
         text_holder.pack(fill="both", expand=True, pady=(8, 0))
         self.display_text = tk.Text(text_holder, wrap="word", height=14, font="TkDefaultFont", relief="flat",
@@ -1911,6 +2009,7 @@ class App:
         ttk.Button(display_row, text="Detect again", command=self.refresh_display_info).pack(side="left")
         ttk.Button(display_row, text="Look up my manual", command=self.lookup_manual).pack(side="left", padx=6)
         ttk.Button(display_row, text="Apply recommended settings", command=self.apply_recommended).pack(side="left")
+        self.refresh_display_choices()
 
         # ----- Details tab (shown right here - no pop-up window) -----
         self.details_text = tk.Text(details_tab, wrap="word", height=12, font="TkFixedFont", relief="flat",
@@ -1939,7 +2038,7 @@ class App:
         self._wraps = [(self.min_label, 330), (self.name_label, 290), (self.status, 360),
                        (self.clear_note, 330), (self.stats_note, 330), (self.wp_help, 330),
                        (self.wp_current_label, 330), (self.update_note, 330),
-                       (self.install_note, 330)]
+                       (self.install_note, 330), (self.black_hint, 330)]
         self.apply_theme()
         tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
 
@@ -1991,6 +2090,7 @@ class App:
         self.credit.configure(foreground=t["muted"])
         self.update_note.configure(foreground=t["muted"])
         self.install_note.configure(foreground=t["muted"])
+        self.black_hint.configure(foreground=t["muted"])
         self.wp_current_label.configure(foreground=t["good"])
         self.wp_listbox.configure(bg=t["field"], fg=t["fg"], selectbackground=t["trough"],
                                   selectforeground=t["fg"])
@@ -2033,7 +2133,8 @@ class App:
                       schedule_minutes=self._int_from(self.sched_min, 1, 60, self.s["schedule_minutes"]),
                       black_all_screens=self.all_var.get(), update_url=self.update_url.get().strip(),
                       update_check_startup=self.update_startup.get(), watch_wallpaper=self.watch_var.get(),
-                      panel_type=self._panel_mode_key(), display_model=self.display_model_var.get().strip()[:60])
+                      panel_type=self._panel_mode_key(), display_model=self.display_model_var.get().strip()[:60],
+                      display_model_target=self._target_key(), black_screen=self.black_screen_var.get())
         if not self.s["watch_wallpaper"]:
             self._wp_now = None  # fall back to Wallpaper Engine's settings file
         save_settings(self.s)
@@ -2064,6 +2165,8 @@ class App:
         self._wp_cache = None
         if self._wp_loaded:
             self._refill_wallpapers()
+        if hasattr(self, "black_combo"):
+            self.refresh_black_options()
 
     def restore(self):
         if not (STATE_FILE.exists() and self.we_dir):
@@ -2109,7 +2212,8 @@ class App:
 
     def refresh_details(self):
         try:
-            mons = ", ".join(monitor_label(m, i + 1) for i, m in enumerate(list_monitors()))
+            mons = ", ".join(monitor_label(m, display_number(m, i + 1), self.display_name_for(m))
+                             for i, m in enumerate(list_monitors()))
             lines = [f"{APP_NAME} {APP_VERSION} - made by {APP_AUTHOR}", "", "Health check:"] + list(self._health) + [
                 "", f"Displays: {mons}", f"Wallpaper Engine folder: {self.we_dir}",
                 f"Windows build: {windows_build()}",
@@ -2218,19 +2322,35 @@ class App:
             chosen = self.history[0][1]
         return chosen
 
-    def collect_screens(self, exe):
-        """Every screen Wallpaper Engine knows about and what each shows right now: [[selector, path], ...]."""
+    def collect_screens(self, exe, only_key=None):
+        """Screens Wallpaper Engine knows about and what each shows right now: [[selector, path], ...].
+        With only_key, just the screen whose Wallpaper Engine key matches."""
         found = []
         try:
             for screen in screen_selectors(self.we_dir):
+                if only_key is not None and screen.get("key", "") != only_key:
+                    continue
                 path = get_current_wallpaper(exe, selector=screen["selector"]) or screen["file"]
                 path = normalize_wallpaper_path(path)
                 if BLACK_NAME not in path:
                     found.append([screen["selector"], path])
         except Exception:
-            log_error("reading all screens")
+            log_error("reading the screens")
             return None
         return found or None
+
+    def black_selector(self):
+        """The Wallpaper Engine screen that goes black (and gets a clicked wallpaper): the one you chose, else the
+        main screen (None)."""
+        chosen = self.s["black_screen"]
+        if chosen and not self.s["black_all_screens"] and self.we_dir:
+            try:
+                for screen in screen_selectors(self.we_dir):
+                    if screen.get("key", "") == chosen:
+                        return screen["selector"]
+            except Exception:
+                pass
+        return None
 
     def go_black(self):
         self.sample_wallpaper()
@@ -2239,10 +2359,13 @@ class App:
             return False
         targets = [None]  # None = Wallpaper Engine's main (first) screen
         saved = self.wallpaper_before(LOOKBACK_SECONDS)
-        if self.s["black_all_screens"]:
-            screens = self.collect_screens(exe)
+        chosen = self.s["black_screen"]
+        if self.s["black_all_screens"] or chosen:
+            screens = self.collect_screens(exe, None if self.s["black_all_screens"] else chosen)
             if screens:
                 saved, targets = screens, [w[0] for w in screens]
+            elif chosen and not self.s["black_all_screens"]:
+                log(f"the chosen screen {chosen!r} wasn't found - using the main screen instead")
         if not saved:  # nothing recorded yet - ask Wallpaper Engine right now
             now = get_current_wallpaper(exe)
             if now:
@@ -2419,20 +2542,24 @@ class App:
         if not exe:
             return "  (Wallpaper Engine not found)"
         try:
-            open_wallpaper(exe, path, None)  # no monitor number = Wallpaper Engine's first (main) monitor
+            open_wallpaper(exe, path, self.black_selector())  # the screen you chose; none = the main screen
         except Exception as e:
             return f"  (couldn't apply it: {e})"
-        self._wp_now = str(path)
+        if self.black_selector() is None:
+            self._wp_now = str(path)
         return "  - applied"
 
     def apply_restore_choice(self, saved):
-        """If you picked a specific wallpaper to return to, that is what the main screen goes back to."""
+        """If you picked a specific wallpaper to return to, that is what the screen goes back to."""
         choice = self.s["restore_choice"]
         if self.s["restore_mode"] != "fixed" or not choice or not Path(choice["file"]).exists():
             return saved
-        # with 'all screens' the other screens keep their own wallpapers; the main screen (no id) is restored last
-        others = [list(w) for w in (saved or []) if w[0] is not None] if self.s["black_all_screens"] else []
-        return others + [[None, choice["file"]]]
+        if self.s["black_all_screens"]:  # the other screens keep their own wallpapers; the main screen (no id) last
+            others = [list(w) for w in (saved or []) if w[0] is not None]
+            return others + [[None, choice["file"]]]
+        if self.s["black_screen"] and saved:  # one chosen screen: it gets the wallpaper you picked
+            return [[w[0], choice["file"]] for w in saved]
+        return [[None, choice["file"]]]
 
     def build_restore_picker(self, win):
         """The wallpaper chooser, built into the given tab."""
@@ -2687,6 +2814,8 @@ class App:
         self.panel_var.set(next((label for key, label in self.panel_modes if key == s["panel_type"]),
                                 self.panel_modes[0][1]))
         self.display_model_var.set(s["display_model"])
+        self.black_screen_var.set(s["black_screen"])
+        self.refresh_display_choices()
         self.on_change()  # saves, re-themes, applies the taskbar effects and the Start-with-Windows entry
         self.apply_scale()
         self.refit()
@@ -2809,6 +2938,86 @@ class App:
             self.warn_label.pack_forget()
             self._warn_visible = False
 
+    def display_name_for(self, m):
+        """Brand and model of the monitor shown as this Windows display, or ''."""
+        gdi = str(m.get("device", "")).lower()
+        for info in self._displays:
+            if info.get("gdi", "").lower() == gdi:
+                return display_title(info)
+        return ""
+
+    def minimise_options(self):
+        return [("all", "All displays")] + [
+            (m["device"], monitor_label(m, display_number(m, i + 1), self.display_name_for(m)))
+            for i, m in enumerate(list_monitors())]
+
+    def _match_display(self, screen):
+        """'Display 2: ASUS XG27ACDMS' when Wallpaper Engine's screen id names a monitor model I recognise."""
+        found = re.search(r"(?i)DISPLAY#([A-Z0-9]{7})#", str(screen.get("key", "")))
+        if not found:
+            return ""
+        code = found.group(1).upper()
+        for info in self._displays:
+            if f"{info.get('brand_code', '')}{info.get('product_code', 0):04X}".upper() == code:
+                return f"Display {info.get('number') or '?'}: {display_title(info)}"
+        return ""
+
+    def black_screen_options(self):
+        """[(key, label)] for 'Go black on': the main screen, all screens, and each screen Wallpaper Engine knows."""
+        options = [("main", "Main screen (Wallpaper Engine's first screen)"), ("all", "All my screens")]
+        if not self.we_dir:
+            return options
+        try:
+            screens = screen_selectors(self.we_dir)
+        except Exception:
+            return options
+        for number, screen in enumerate(screens, 1):
+            if screen.get("key", ""):
+                match = self._match_display(screen)
+                label = f"Screen {number}: showing '{screen['title']}'" + (f" - {match}" if match else "")
+                options.append((f"screen:{screen['key']}", label))
+        return options
+
+    def _black_key(self):
+        if self.all_var.get():
+            return "all"
+        return f"screen:{self.black_screen_var.get()}" if self.black_screen_var.get() else "main"
+
+    def sync_black_combo(self):
+        label = next((l for k, l in self._black_options if k == self._black_key()), None)
+        if label is None:  # a saved screen that isn't known right now (unplugged, or Wallpaper Engine not found)
+            label = "Saved screen not found - the main screen will be used"
+        self.black_var.set(label)
+
+    def refresh_black_options(self):
+        self._black_options = self.black_screen_options()
+        self.black_combo.configure(values=[l for _, l in self._black_options])
+        self.sync_black_combo()
+
+    def on_black_choice(self):
+        key = next((k for k, l in self._black_options if l == self.black_var.get()), "main")
+        self.all_var.set(key == "all")
+        self.black_screen_var.set(key.split(":", 1)[1] if key.startswith("screen:") else "")
+        self.on_change()
+
+    def _target_key(self):
+        return next((k for k, l in self._target_options if l == self.target_var.get()), "")
+
+    def refresh_display_choices(self):
+        """Rebuild the drop-downs that list displays (windows to minimise, screen to black out, model target)."""
+        self.display_options = self.minimise_options()
+        device, label = next((o for o in self.display_options if o[0] == self.s["display"]), self.display_options[0])
+        self.s["display"] = device
+        self.display_var.set(label)
+        self.combo.configure(values=[lbl for _, lbl in self.display_options])
+        self.refresh_black_options()
+        self._target_options = [("", "Main screen")] + [
+            (str(d["number"]), f"Display {d['number']}: {display_title(d)}") for d in self._displays if d.get("number")]
+        label = next((l for k, l in self._target_options if k == self.s["display_model_target"]),
+                     self._target_options[0][1])
+        self.target_var.set(label)
+        self.target_combo.configure(values=[l for _, l in self._target_options])
+
     def _panel_mode_key(self):
         return next((key for key, label in self.panel_modes if label == self.panel_var.get()), "auto")
 
@@ -2820,12 +3029,14 @@ class App:
             log_error("detecting the monitors")
             self._displays = []
         self._displays_loaded = True
+        self.refresh_display_choices()
         self.render_display_report()
 
     def render_display_report(self):
         try:
             text = build_display_report(self._displays, self._panel_mode_key(), self.display_model_var.get(),
-                                        self.s, bool(self.taskbar.get()), max(1, len(list_monitors())))
+                                        self.s, bool(self.taskbar.get()), max(1, len(list_monitors())),
+                                        self.s["display_model_target"])
         except Exception:
             log_error("describing the display")
             text = "Something went wrong while describing your display - see the log in the Details tab."
@@ -2848,7 +3059,8 @@ class App:
 
     def lookup_manual(self):
         """Open a web search for this monitor's manual, so you can follow the steps for your exact model."""
-        info = self._displays[0] if self._displays else {}
+        info = (self._displays[pick_model_target(self._displays, self.s["display_model_target"])]
+                if self._displays else {})
         typed = self.display_model_var.get().strip()
         brand = identify_brand(typed, info.get("brand", "")) if typed else info.get("brand", "")
         model = typed or info.get("name", "")
@@ -2859,6 +3071,8 @@ class App:
 
     def apply_recommended(self):
         changes = recommended_settings(max(1, len(list_monitors())))
+        if self.s["black_screen"]:  # you picked one screen to black out - don't override that with 'all screens'
+            changes.pop("black_all_screens", None)
         if not messagebox.askyesno(APP_NAME, "Apply the recommended settings for an OLED screen?\n\n"
                                              "This turns on: the black screen after 2 minutes, hiding desktop icons "
                                              "and the taskbar while black, turning the display off after 10 minutes, "
@@ -3033,6 +3247,7 @@ class App:
         self.wp_current_label.configure(wraplength=max(200, width - 80))
         self.update_note.configure(wraplength=max(200, width - 80))
         self.install_note.configure(wraplength=max(200, width - 80))
+        self.black_hint.configure(wraplength=max(200, width - 80))
 
     def restore_window_size(self):
         size = self.s.get("window_size")
