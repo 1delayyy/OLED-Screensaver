@@ -17,3 +17,10 @@ v1.1.0
 Updated how the display function works
 moved black out all my screens from the while black tab
 added more OLED brans and model numbers to the find instructions button
+
+
+v1.2.0
+
+Added monitor brand name and display number options 
+Updated detection on the windows monitor display layout (Kinda buggy and detects other wallpapers as screens, Lmao. will fix that in a future update)
+Added more monitor brands to the OLED care manuals 
