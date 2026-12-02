@@ -11,6 +11,7 @@ Details Tab
 While Black Tab 
 Multiple Other Features
 
+------------------------------------------------------------------------------------------------------------------------------------------------------
 
 v1.1.0
 
@@ -18,9 +19,80 @@ Updated how the display function works
 moved black out all my screens from the while black tab
 added more OLED brans and model numbers to the find instructions button
 
+------------------------------------------------------------------------------------------------------------------------------------------------------
 
 v1.2.0
 
 Added monitor brand name and display number options 
 Updated detection on the windows monitor display layout (Kinda buggy and detects other wallpapers as screens, Lmao. will fix that in a future update)
 Added more monitor brands to the OLED care manuals 
+
+------------------------------------------------------------------------------------------------------------------------------------------------------
+
+1.3.0 — interface redesign
+Added
+Design tokens and fonts
+
+One colour table per theme: bg, card, field, button, hover, stroke, trough, fg, muted, accent, accent_fg, good, warn, bad. Every colour in the window comes from here, so the dark and light looks stay coherent.
+pick_ui_family() — uses Segoe UI Variable Text when Windows 11 has it, otherwise Segoe UI.
+ui_font() and lighten() (mixes a colour toward white or black for hover and pressed states).
+_font_for() — named fonts, so the Text size setting resizes every label, tab and button at once.
+Widgets
+
+Slider — flat track, round knob, the number beside the name instead of a tick-mark scale. Drag, click to jump, arrow keys, Page Up/Down, Home/End. Keeps tk.Scale's get()/set(), so no settings code changed.
+Check — a checkbox drawn in the app: rounded box with a check mark, hover brightening, accent focus ring, Space or Enter to tick. Replaces Tk's box-with-an-asterisk indicator.
+ToolTip — hover hints after 650 ms, themed with the current colours. Used wherever a setting needs one sentence of explanation (fade, auto-hide, start-with-Windows, wallpaper search).
+Interface building blocks
+
+card, row, label, check, button, entry_for, combo_for, spin_for, slider_for, text_box, tip — spacing, heading, colour role and widget style are decided once, so nothing is styled by hand.
+scroll_tab() — each page scrolls, with a scrollbar that appears only when the content is taller than the window. This is why the window stayed a normal size instead of growing past 1000 px.
+on_wheel() — the wheel scrolls the page you are on, wherever the pointer is; over the row of tabs it moves between tabs; text boxes and lists still scroll themselves.
+set_chip() + CHIP_BY_STATUS — the coloured pill in the header: Watching, Paused, Snoozed, Screen black, Display off, Off schedule, Testing, Fading, Off, Needs setup, Problem.
+toast(), flash_saved(), _kill_toast() — a small Saved note near the bottom-right after settings are written; it disappears by itself and can be clicked away.
+_style() (every ttk colour and size in one place) and _recolour() (walks the plain Tk widgets and applies each widget's colour role).
+startup_note(), startup_how(), refresh_startup_note() — the app says out loud, under the checkbox, when Windows refused the start-with-Windows entry and what to do about it.
+Behaviour
+
+Esc hides the window, same as the X.
+Enter applies what you typed in text fields; Ctrl+Enter saves the programs dialog.
+About shows the exact path of your settings file.
+The Wallpaper Engine box shows the folder the app found, instead of an empty field.
+
+Changed
+
+Every screen rebuilt as cards, each with a heading and a plain-language note. Tab names and their order are unchanged, so nothing moved on you.
+Dark and light themes rewritten rather than retuned; the title bar follows the theme.
+Settings are still written the moment you change them, and now the Saved note confirms it.
+Buttons are flat with hover, pressed and disabled states; the primary action (Test now) is accent-filled. Disabled buttons keep their fill, so they still read as buttons.
+Drop-downs, text fields, spin boxes and scrollbars recoloured: hairline borders, thin scrollbar, focus ring in the accent colour, accent-tinted selection.
+Text size (70–200 %) scales the whole interface — tabs and buttons included — and the window grows to suit. It previously left tabs and buttons at the old size, so 140 % cut the tab labels off.
+Long sentences re-wrap when you drag the window edge instead of leaving a column of air beside them.
+The wallpaper picker joined the card style: search box with a tooltip (Enter applies the first match), a shorter list, clearer button names — "Go back to whatever was on" instead of "Automatic".
+The programs dialog: Cancel button, Escape closes, Ctrl+Enter saves, themed text box with a border, and the caret starts in the text so you can type straight away.
+App and About re-balanced: App = Wallpaper Engine + On this PC (install / uninstall); About = Settings file + Updates.
+Version 1.2.3 → 1.3.0.
+
+Fixed
+
+The Wallpaper, Stats, Display and Details pages never filled themselves in — after the page rewrite, the tab-identity attributes pointed at the frame inside the page rather than the page itself.
+KeyError: 'Off' in the main loop: the status-to-pill table passed its two arguments the wrong way round, which also swallowed the real error message from the log.
+push_settings_to_ui called a slider callback that had been removed.
+A slider showed no number until you dragged it for the first time.
+Changing the text size could leave the window smaller than the new fonts needed.
+The window could ask for a minimum size larger than the screen at extreme text sizes; the minimum is now capped so the window always stays usable and pages scroll.
+
+Removed
+
+on_slide — the slider shows its own number now, so the label callback under it had no job.
+The start-up shortcut route via wscript.exe: it could stall for half a minute while antivirus software held the process, and it hung the app on launch while it tried.
+Earlier the same day — shipped as 1.2.3
+Changed
+Start with Windows is a value in HKCU\...\CurrentVersion\Run, no longer an IdleBlack.vbs script in the Startup folder — antivirus software treated the script as malware and removed it, which quietly switched autostart off after update reboots.
+A copy only ever deletes a start-up entry that points at itself, so running the .py while the .exe is installed cannot switch the other copy's autostart off. A log line says so when that happens.
+A packaged .exe re-registers itself at launch when the setting says it should, so a rebuilt exe keeps its own start-up entry instead of leaving the old one behind.
+An old Startup-folder script from earlier versions is cleaned up when the option is switched off.
+Taskbar transparency work in this build
+The two layers — clear background and fade the whole bar — stack instead of excluding each other.
+Check if it works measures the bar rather than trusting the API's return value: reads with the effect off and on three times each, reveals an auto-hidden bar first and puts it back afterwards, and words its verdict for the layers you actually have on.
+A keep-alive that survives drift: it relearns what "see-through here" measures every ten minutes because the wallpaper behind the bar changes, takes the lower of two readings before acting, and notices when Windows has built a new taskbar window and re-applies to that one.
+The tint slider goes down to 0, which is the crystal-clear setting.
