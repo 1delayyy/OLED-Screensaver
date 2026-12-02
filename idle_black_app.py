@@ -21,6 +21,7 @@ import time
 import tkinter as tk
 import traceback
 import webbrowser
+import winreg
 import zlib
 from ctypes import wintypes
 from pathlib import Path
@@ -34,7 +35,7 @@ except Exception:
     pystray = None
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -52,6 +53,10 @@ TEST_SECONDS = 3       # how long the 'Test now' button stays black before rever
 LOOKBACK_SECONDS = 60   # restore the wallpaper that was showing this long before the screensaver started
 STARTUP_VBS = (Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup"
                / "IdleBlack.vbs")
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"   # where Windows looks for logon programs
+RUN_VALUE = "OLED Screensaver"
+STARTUP_LNK = (Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup"
+               / f"{APP_NAME}.lnk")  # the second door, used when the registry entry is refused
 DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "display": "all", "restore_windows": False, "auto_pause": True,
             "dark_mode": True, "hide_icons": True, "taskbar_while_black": False,
@@ -187,18 +192,99 @@ def clean_settings(data):
     return clean, skipped
 
 
+def startup_command():
+    """The command Windows runs at logon for this copy of the app."""
+    if FROZEN:
+        return f'"{sys.executable}" --minimized'
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    pyw = pyw if pyw.exists() else Path(sys.executable)
+    return f'"{pyw}" "{Path(__file__).resolve()}" --minimized'
+
+
+LAST_STARTUP_ERROR = None  # the Windows error from the last attempt to register at logon, if it failed
+
+
+def _startup_link_is_ours():
+    """Does the Startup-folder shortcut belong to this app? A .lnk keeps its target as plain text inside, so
+    that is enough to tell ours from one an older or other copy left behind."""
+    try:
+        inside = STARTUP_LNK.read_bytes().decode("latin-1", "ignore").lower()
+    except OSError:
+        return False
+    return f"{APP_NAME.lower()}.exe" in inside or "idle_black_app.py" in inside
+
+
+def startup_is_on():
+    """True when a copy of this app is registered to start with Windows, by either supported means."""
+    if _startup_link_is_ours():
+        return True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
+            return bool(str(value).strip())
+    except OSError:
+        return False
+
+
+def startup_how():
+    """Which door logon comes in through, for the health check and the log."""
+    if startup_command() in _run_value():
+        return "registry entry"
+    if _startup_link_is_ours():
+        return "Startup folder shortcut"
+    return ""
+
+
+def _run_value():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            return str(winreg.QueryValueEx(key, RUN_VALUE)[0])
+    except OSError:
+        return ""
+
+
 def set_startup(enabled):
+    """Start with Windows is one value in the user's Run key, and nothing else is tried.
+
+    A script in the Startup folder is removed as malware; spawning wscript to make a shortcut there can hang
+    for half a minute while antivirus software holds it; and hand-made shortcuts or scheduled tasks that work
+    around an antivirus block are what malware does. So when Windows refuses the value, the app says so."""
+    global LAST_STARTUP_ERROR
+    LAST_STARTUP_ERROR = None
     if enabled:
-        if FROZEN:
-            line = 'CreateObject("WScript.Shell").Run """%s"" --minimized", 0, False\n' % sys.executable
-        else:
-            pyw = Path(sys.executable).with_name("pythonw.exe")
-            pyw = pyw if pyw.exists() else Path(sys.executable)
-            line = ('CreateObject("WScript.Shell").Run """%s"" ""%s"" --minimized", 0, False\n'
-                    % (pyw, Path(__file__).resolve()))
-        STARTUP_VBS.write_text(line, encoding="utf-16")  # UTF-16 keeps non-English user names working
-    else:
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, startup_command())
+            return
+        except OSError as e:
+            LAST_STARTUP_ERROR = e.winerror
+            log(f"Windows refused the autostart entry (error {e.winerror}) - this is what antivirus software does")
+            return
+    # Running the .py while the .exe is installed (or the other way round) must not switch off the other
+    # copy's autostart: only remove an entry that points at this copy.
+    current = _run_value()
+    if current:
+        try:
+            if current.strip().lower() == startup_command().strip().lower():
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                                    winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, RUN_VALUE)
+            else:
+                log(f"left the autostart entry alone - it launches {current[:120]}, not this copy")
+        except OSError:
+            pass
+    try:  # older versions used a script in the Startup folder; remove one if it is still there
         STARTUP_VBS.unlink(missing_ok=True)
+    except OSError:
+        pass  # Bitdefender can make that file read-only; the Run key is what matters
+
+
+def startup_note():
+    """The line shown under the 'Start with Windows' box when the box says one thing and Windows another."""
+    if LAST_STARTUP_ERROR == 5:
+        return ("Windows refused it (Access denied) - your antivirus is blocking the start-up entry. Allow "
+                "this program in its protection history, then untick and tick this box.")
+    return "Not registered with Windows. Untick and tick this box to try again."
 
 
 # ---------- idle detection ----------
@@ -338,15 +424,19 @@ def read_entries(we_dir):
     sections = sorted(cfg.items(), key=lambda kv: kv[0].lower() != me) if isinstance(cfg, dict) else [("", cfg)]
     for name, section in sections:
         entries = []
-        for sel in _find_key(section, "selectedwallpapers"):
-            if not isinstance(sel, dict):
-                continue
+        for sel in _find_key(section, "selectedwallpapers"):  # the first block is what is showing now; the ones
+            if not isinstance(sel, dict):                     # under 'wallpaperconfigrecent' are Wallpaper Engine's
+                continue                                      # history, not live screens
+            found = []
             if sel.get("file"):
-                entries.append({"key": "", "file": sel["file"], "raw": sel})
+                found.append({"key": "", "file": sel["file"], "raw": sel})
             else:
                 for key, entry in sel.items():
                     if isinstance(entry, dict) and entry.get("file"):
-                        entries.append({"key": str(key), "file": entry["file"], "raw": entry})
+                        found.append({"key": str(key), "file": entry["file"], "raw": entry})
+            if found:
+                entries = found
+                break
         if entries:
             for e in entries:
                 e["section"] = name
@@ -373,6 +463,70 @@ def open_wallpaper(exe, file, monitor=None):
         raise
     log("ran: " + " ".join(cmd) + f"  -> exit code {result.returncode}")
     return result.returncode
+
+
+# ---------- which screen a choice means ----------
+def windows_screens():
+    """Windows' displays in the order Wallpaper Engine numbers its screens: the main (primary) display is its
+    screen 1, then the others by their DISPLAYn number. Verified against Wallpaper Engine: -monitor 0 is the
+    primary display, -monitor 1 the next one. [{'index': 0, 'device': '\\\\.\\DISPLAY2', 'number': 2,
+    'primary': True}, ...]"""
+    monitors = sorted(list_monitors(), key=lambda m: (not m["primary"], display_number(m, 99),
+                                                      str(m.get("device", ""))))
+    return [{"index": i, "device": m["device"], "number": display_number(m, i + 1), "primary": m["primary"]}
+            for i, m in enumerate(monitors)]
+
+
+def we_screen_index(screen):
+    """Wallpaper Engine's own number for one of its screens, or None when it has none."""
+    if isinstance(screen.get("selector"), int):
+        return screen["selector"]
+    found = re.search(r"(?i)monitor\s*(\d+)$", str(screen.get("key", "")))
+    return int(found.group(1)) if found else None
+
+
+def screen_choice(saved):
+    """The screen a saved 'black_screen' choice means: its Wallpaper Engine number, or None for every screen.
+    'main'/'' is Wallpaper Engine's first screen (your main display), 'screen2' its second one; a Windows display
+    name ('\\\\.\\DISPLAY2') or an old Wallpaper Engine id ('Monitor1') still means the same screen it did before."""
+    text = str(saved or "").strip()
+    if text.lower() == "all":
+        return None
+    screens = windows_screens()
+    friendly = re.fullmatch(r"(?i)screen\s*(\d+)", text)
+    if friendly:
+        return int(friendly.group(1)) - 1
+    engine = re.fullmatch(r"(?i)monitor\s*(\d+)", text)
+    if engine:
+        return int(engine.group(1))
+    for screen in screens:  # saved as one of Windows' display names
+        if screen["device"].lower() == text.lower():
+            return screen["index"]
+    found = re.search(r"(?i)DISPLAY(\d+)", text)
+    if found:
+        wanted = int(found.group(1))
+        for screen in screens:
+            if screen["number"] == wanted:
+                return screen["index"]
+    return 0
+
+
+def screen_choice_label(saved):
+    """'Screen 2: ASUS XG27ACDMS (Display 2, main display)' - the screen a choice points at, named after the
+    monitor that is really on it, so a wrong guess is easy to spot."""
+    names = {}
+    try:
+        for info in read_display_edids():
+            names[str(info.get("gdi", "")).lower()] = display_title(info)
+    except Exception:
+        log_error("reading the monitors")
+    index = screen_choice(saved)
+    for screen in windows_screens():
+        if screen["index"] == index:
+            name = names.get(screen["device"].lower(), "")
+            label = f"Screen {index + 1}" + (f": {name}" if name else f": {screen['device']}")
+            return label + f" (Display {screen['number']}" + (", main display)" if screen["primary"] else ")")
+    return f"Screen {index + 1}"
 
 
 # ---------- window / monitor helpers ----------
@@ -592,12 +746,32 @@ def foreground_media():
 
 
 # ---------- themes ----------
+# 'bg' is the window, 'card' the panels settings sit in, 'stroke' their hairline border, 'accent' the one colour
+# used for things you can act on. Every colour the interface uses comes from here, so both themes stay coherent.
 THEMES = {
-    "dark": {"bg": "#121212", "fg": "#e6e6e6", "field": "#1e1e1e", "button": "#2d2d2d",
-             "trough": "#3a3a3a", "muted": "#9a9a9a", "good": "#4cd08a"},
-    "light": {"bg": "#f0f0f0", "fg": "#111111", "field": "#ffffff", "button": "#e1e1e1",
-              "trough": "#c8c8c8", "muted": "#555555", "good": "#0a7a45"},
+    "dark": {"bg": "#202020", "card": "#2b2b2b", "field": "#333333", "button": "#3a3a3a", "hover": "#464646",
+             "stroke": "#3f3f3f", "trough": "#454545", "fg": "#f4f4f4", "muted": "#a6a6a6", "accent": "#4cc2ff",
+             "accent_fg": "#00263a", "good": "#6ecf8b", "warn": "#f2b25c", "bad": "#f4878f"},
+    "light": {"bg": "#f4f4f4", "card": "#ffffff", "field": "#fdfdfd", "button": "#eeeeee", "hover": "#e0e0e0",
+              "stroke": "#dcdcdc", "trough": "#d0d0d0", "fg": "#1b1b1b", "muted": "#5f5f5f", "accent": "#0f6cbd",
+              "accent_fg": "#ffffff", "good": "#0e7a41", "warn": "#8a5a00", "bad": "#c42b1c"},
 }
+
+
+def lighten(hex_colour, amount):
+    """Mix a #rrggbb colour toward white (amount > 0) or black (amount < 0) - for hover and pressed states."""
+    number = int(hex_colour.lstrip("#"), 16)
+    channels = [(number >> shift) & 0xFF for shift in (16, 8, 0)]
+    target = 255 if amount >= 0 else 0
+    return "#%02x%02x%02x" % tuple(round(channel + (target - channel) * abs(amount)) for channel in channels)
+
+
+def ui_font(size, weight="normal", family=None):
+    """A font from the UI family at a given size, for anything drawn outside the default Tk fonts."""
+    return (family or UI_FAMILY, size, weight) if weight else (family or UI_FAMILY, size)
+
+
+UI_FAMILY = "Segoe UI"        # replaced with 'Segoe UI Variable Text' at startup when Windows has it
 user32.GetParent.argtypes = [wintypes.HWND]
 user32.GetParent.restype = wintypes.HWND
 dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
@@ -701,6 +875,8 @@ def make_tray_image():
 # ---------- transparent taskbar ----------
 # Windows has no official setting for a fully clear taskbar. This uses the same undocumented call as
 # TranslucentTB (SetWindowCompositionAttribute); Windows re-asserts its own look now and then, so it is re-applied.
+# Since 26H2 (26300.10066, KB5132057) the call is still honoured but Windows repaints the bar in its own look more
+# often, so the result is checked on screen (translucency_gap below) instead of trusting the call's return value.
 class ACCENTPOLICY(ctypes.Structure):
     _fields_ = [("AccentState", ctypes.c_int), ("AccentFlags", ctypes.c_int),
                 ("GradientColor", ctypes.c_uint), ("AnimationId", ctypes.c_int)]
@@ -742,6 +918,66 @@ def set_taskbar_clear(enabled, opacity_percent=0):
             accent.AccentState = 0  # ACCENT_DISABLED
         data = WINCOMPATTRDATA(19, ctypes.cast(ctypes.byref(accent), ctypes.c_void_p), ctypes.sizeof(accent))
         set_attr(hwnd, ctypes.byref(data))  # 19 = WCA_ACCENT_POLICY
+
+
+def bar_rectangle(hwnd=None):
+    """Where a taskbar window sits on the desktop, as (left, top, right, bottom)."""
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd or user32.FindWindowW("Shell_TrayWnd", None), ctypes.byref(rect))
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def bar_is_shown(hwnd=None):
+    """False when 'automatically hide the taskbar' has the bar out of sight: Windows then parks its window just
+    below the desktop, so its colours cannot be read and there is nothing to see through either."""
+    left, top, right, bottom = bar_rectangle(hwnd)
+    vleft, vtop = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)  # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+    vright, vbottom = vleft + user32.GetSystemMetrics(78), vtop + user32.GetSystemMetrics(79)
+    return min(bottom, vbottom) - max(top, vtop) >= 10
+
+
+def screen_pixel(hdc, x, y):
+    """The colour actually on screen at x,y as (r, g, b), or None."""
+    colour = gdi32.GetPixel(hdc, x, y)
+    return None if colour == 0xFFFFFFFF else (colour & 255, (colour >> 8) & 255, (colour >> 16) & 255)
+
+
+def translucency_gap(hwnd=None):
+    """How see-through a taskbar looks at this instant, as 0-255: the average distance between the bar's colour
+    and the wallpaper just next to it, both read from the screen one after the other. A solid bar scores ~45 on
+    the same desktop, a clear one ~25; a wallpaper that is dark as the bar scores low either way. -1 when nothing
+    can be read (bar hidden, screen locked). Windows accepts these accent calls and then often paints its own
+    look back over them, so measuring what you see is the only way to know whether it held."""
+    hwnd = hwnd or user32.FindWindowW("Shell_TrayWnd", None)
+    if not hwnd or not bar_is_shown(hwnd):
+        return -1
+    left, top, right, bottom = bar_rectangle(hwnd)
+    side = top - 12 if top > 24 else bottom + 12  # a strip of bare wallpaper above (or below) the bar
+    middle = top + (bottom - top) // 2
+    hdc, total, seen = user32.GetDC(None), 0.0, 0
+    try:
+        for frac in (0.05, 0.12, 0.22, 0.62, 0.74, 0.88):  # near the edges, where the bar holds no icons
+            x = int(left + (right - left) * frac)
+            bar, wall = screen_pixel(hdc, x, middle), screen_pixel(hdc, x, side)
+            if bar and wall:
+                total += sum(abs(a - b) for a, b in zip(bar, wall)) / 3
+                seen += 1
+    finally:
+        user32.ReleaseDC(None, hdc)
+    return round(total / seen, 1) if seen else -1
+
+
+def mean(values):
+    return round(sum(values) / len(values), 1) if values else -1
+
+
+def median(values):
+    """Middle reading, not the average: one frame caught mid-repaint should not decide what the taskbar looks like."""
+    if not values:
+        return -1
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return round(ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2, 1)
 
 
 # Experimental fallback: fade the WHOLE taskbar (icons and clock too) with ordinary window transparency.
@@ -828,27 +1064,6 @@ def describe_taskbar():
         user32.EnumChildWindows(hwnd, WNDENUMPROC(cb), 0)
         lines += [f"      child: {k}" for k in kids[:15]]
     return lines or ["  (taskbar window not found)"]
-
-
-def sample_taskbar():
-    """Screen colours at a few spots along the main taskbar, as [(r, g, b), ...]."""
-    hwnd = user32.FindWindowW("Shell_TrayWnd", None)
-    if not hwnd:
-        return []
-    rect = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    hdc = user32.GetDC(None)
-    spots = []
-    try:
-        for frac in (0.04, 0.15, 0.3, 0.7, 0.85, 0.96):  # towards the edges, where there are usually no icons
-            x = int(rect.left + (rect.right - rect.left) * frac)
-            y = rect.top + (rect.bottom - rect.top) // 2
-            c = gdi32.GetPixel(hdc, x, y)
-            if c != 0xFFFFFFFF:  # CLR_INVALID
-                spots.append((c & 255, (c >> 8) & 255, (c >> 16) & 255))
-    finally:
-        user32.ReleaseDC(None, hdc)
-    return spots
 
 
 # ---------- screen time recorder ----------
@@ -966,13 +1181,19 @@ def running_exe_names():
 
 
 def screen_selectors(we_dir):
-    """The screens Wallpaper Engine knows about: [{'selector', 'file', 'title'}, ...]. The selector is a monitor
-    number or Wallpaper Engine's own location id; None means 'the main screen'."""
-    screens = []
+    """The screens Wallpaper Engine knows about: [{'selector', 'file', 'title', 'key'}, ...], one entry per screen.
+    The selector is the monitor number (Wallpaper Engine counts from 0) or its own location id; None means 'the
+    main screen'. Screens Wallpaper Engine still remembers from a monitor that is not plugged in are left out."""
+    connected = len(list_monitors()) or 99
+    screens, seen = [], set()
     for e in read_entries(we_dir):
         m = re.search(r"(?i)monitor\s*(\d+)$", e["key"])
-        selector = int(m.group(1)) if m else (e["key"] or None)
-        screens.append({"selector": selector, "file": e["file"], "title": e["title"], "key": e["key"]})
+        if m and int(m.group(1)) >= connected:
+            continue  # Wallpaper Engine keeps screens that are no longer connected
+        if e["key"] not in seen:
+            seen.add(e["key"])
+            selector = int(m.group(1)) if m else (e["key"] or None)
+            screens.append({"selector": selector, "file": e["file"], "title": e["title"], "key": e["key"]})
     return screens
 
 
@@ -996,13 +1217,15 @@ START_MENU_LINK = (Path(os.environ.get("APPDATA", str(Path.home()))) / "Microsof
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OLEDScreensaverByDelay"
 
 
-def make_shortcut(link, target, icon=None):
+def make_shortcut(link, target, icon=None, args=""):
     """Create a Windows shortcut with a throw-away VBScript (no extra packages needed)."""
     link.parent.mkdir(parents=True, exist_ok=True)
     lines = ['Set shell = CreateObject("WScript.Shell")',
              f'Set shortcut = shell.CreateShortcut("{link}")',
              f'shortcut.TargetPath = "{target}"',
              f'shortcut.WorkingDirectory = "{Path(target).parent}"']
+    if args:
+        lines.append(f'shortcut.Arguments = "{args}"')
     if icon:
         lines.append(f'shortcut.IconLocation = "{icon}"')
     lines += [f'shortcut.Description = "{APP_NAME}"', "shortcut.Save"]
@@ -1080,6 +1303,10 @@ def uninstall_app(delete_settings=False):
     """Remove the shortcut, startup entry and 'Installed apps' entry, then delete the program folder."""
     close_running_copy()
     undo_ui_changes()
+    try:
+        set_startup(False)  # removes the Run key value, and an old Startup script if one is left over
+    except OSError:
+        pass
     for path in (START_MENU_LINK, STARTUP_VBS):
         try:
             path.unlink(missing_ok=True)
@@ -1640,6 +1867,234 @@ def build_display_report(displays, mode, model_override, settings, taskbar_autoh
     return "\n".join(lines)
 
 
+# ---------- interface building blocks ----------
+def pick_ui_family(root):
+    """Use the Windows 11 interface font when it's installed, otherwise plain Segoe UI."""
+    try:
+        families = {name.lower() for name in tkfont.families(root)}
+    except tk.TclError:
+        return "Segoe UI"
+    for name in ("Segoe UI Variable Text", "Segoe UI"):
+        if name.lower() in families:
+            return name
+    return "Segoe UI"
+
+
+class ToolTip:
+    """A hover hint. Tk has none built in, and half of these settings need one sentence of explanation."""
+
+    def __init__(self, widget, text):
+        self.widget, self.text, self.window, self.job = widget, text, None, None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<Button-1>", self._hide, add="+")
+        widget.bind("<FocusOut>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        self.job = self.widget.after(650, self._show)
+
+    def _cancel(self):
+        if self.job:
+            self.widget.after_cancel(self.job)
+            self.job = None
+
+    def _show(self):
+        self.job = None
+        if self.window or not self.text or not self.widget.winfo_viewable():
+            return
+        theme = getattr(self.widget.winfo_toplevel(), "bd_theme", THEMES["dark"])
+        x = self.widget.winfo_rootx() + 12
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.window = tk.Toplevel(self.widget)
+        self.window.wm_overrideredirect(True)
+        self.window.wm_geometry(f"+{x}+{y}")
+        self.window.attributes("-topmost", True)
+        tk.Label(self.window, text=self.text, justify="left", wraplength=320, bg=theme["field"],
+                 fg=theme["fg"], relief="flat", padx=10, pady=6,
+                 highlightthickness=1, highlightbackground=theme["stroke"], font="TkDefaultFont").pack()
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self.window:
+            self.window.destroy()
+            self.window = None
+
+
+class Slider(tk.Frame):
+    """A flat slider with a round knob and the value beside the name: Tk's own tk.Scale looks forty years old.
+    Keeps tk.Scale's get()/set() so the settings code is unchanged, and calls on_change when you let go."""
+
+    def __init__(self, parent, from_=0, to=100, value=None, resolution=1, label="", suffix="", length=240,
+                 on_change=None):
+        super().__init__(parent)
+        self.from_, self.to, self.resolution = from_, to, resolution
+        self.suffix, self.on_change, self.length = suffix, on_change, length
+        self._value = from_ if value is None else value
+        self._dragging = False
+        self.row = tk.Frame(self)
+        self.row.pack(fill="x")
+        self.name_label = tk.Label(self.row, text=label, anchor="w", justify="left", font="TkDefaultFont")
+        self.name_label.pack(side="left")
+        self.value_label = tk.Label(self.row, anchor="e", font="TkDefaultFont")
+        self.value_label.pack(side="right")
+        self.canvas = tk.Canvas(self, height=26, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="x")
+        self._set_value(self._value)  # also writes the number beside the name
+        self.canvas.bind("<Configure>", lambda e: self._paint())
+        self.canvas.bind("<Button-1>", self._pressed)
+        self.canvas.bind("<B1-Motion>", self._dragged)
+        self.canvas.bind("<ButtonRelease-1>", self._released)
+        for key, step in (("<Left>", -1), ("<Down>", -1), ("<Right>", 1), ("<Up>", 1)):
+            self.canvas.bind(key, lambda e, s=step: self._nudge(s))
+        self.canvas.bind("<Next>", lambda e: self._nudge(10))
+        self.canvas.bind("<Prior>", lambda e: self._nudge(-10))
+        self.canvas.bind("<Home>", lambda e: self._set_value(self.from_))
+        self.canvas.bind("<End>", lambda e: self._set_value(self.to))
+
+    # -- the value --
+    @property
+    def value(self):
+        return self._value
+
+    def get(self):
+        return int(self._value) if float(self.resolution).is_integer() else self._value
+
+    def set(self, value):
+        self._set_value(value)
+
+    def _set_value(self, raw, notify=False):
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            return
+        steps = round((max(self.from_, min(self.to, number)) - self.from_) / self.resolution)
+        value = self.from_ + steps * self.resolution
+        self._value = int(value) if float(self.resolution).is_integer() else round(value, 4)
+        self.value_label.config(text=f"{self._value}{self.suffix}")
+        self._paint()
+        if notify and self.on_change:
+            self.on_change(self)
+
+    # -- drawing --
+    def _paint(self, _event=None):
+        canvas = self.canvas
+        canvas.delete("all")
+        width = max(40, canvas.winfo_width())
+        middle, theme = 13, getattr(self, "_theme", THEMES["dark"])
+        left, right = 10, width - 10
+        span = max(1, right - left)
+        ratio = 0.0 if self.to == self.from_ else (self._value - self.from_) / (self.to - self.from_)
+        knob = left + int(span * ratio)
+        canvas.create_line(left, middle, right, middle, fill=theme["trough"], width=4, capstyle="round")
+        canvas.create_line(left, middle, max(left, knob), middle, fill=theme["accent"], width=4, capstyle="round")
+        radius = 8 if self._dragging else 7
+        canvas.create_oval(knob - radius, middle - radius, knob + radius, middle + radius,
+                           fill="#ffffff" if theme is THEMES["dark"] else theme["accent"],
+                           outline=theme["accent"], width=2)
+
+    # -- interaction --
+    def _pressed(self, event):
+        self._dragging = True
+        self.canvas.focus_set()
+        self._paint()
+        self._value_at(event.x)
+
+    def _dragged(self, event):
+        self._value_at(event.x)
+
+    def _released(self, _event):
+        self._dragging = False
+        self._paint()
+        if self.on_change:
+            self.on_change(self)
+
+    def _value_at(self, x):
+        width = max(40, self.canvas.winfo_width())
+        span = max(1, (width - 20))
+        ratio = min(1.0, max(0.0, (x - 10) / span))
+        self._set_value(self.from_ + ratio * (self.to - self.from_))
+
+    def _nudge(self, steps):
+        self._set_value(self._value + steps * self.resolution, notify=True)
+
+    # -- theming and scaling --
+    def retheme(self, theme, scale):
+        self._theme = theme
+        self.configure(bg=theme["card"])
+        self.row.configure(bg=theme["card"])
+        self.canvas.configure(bg=theme["card"])
+        size = max(8, round(10 * scale))
+        self.name_label.configure(bg=theme["card"], fg=theme["fg"], font=ui_font(size))
+        self.value_label.configure(bg=theme["card"], fg=theme["accent"], font=ui_font(size, "bold"))
+        self._paint()
+
+
+class Check(tk.Frame):
+    """A checkbox: a rounded box with a check mark, drawn by us because Tk's own indicator is a box with an
+    asterisk in it. Toggles the variable and calls command, exactly like ttk.Checkbutton, and takes part in
+    keyboard focus: Tab to it, Space or Enter to tick it."""
+
+    def __init__(self, parent, text, variable, command=None):
+        super().__init__(parent)
+        self.var, self.command, self._theme = variable, command, THEMES["dark"]
+        self._hover = self._focus = False
+        self.box = tk.Canvas(self, width=20, height=20, highlightthickness=0, bd=0, takefocus=True, cursor="hand2")
+        self.box.pack(side="left", padx=(0, 10))
+        self.text_label = tk.Label(self, text=text, anchor="w", justify="left", font="TkDefaultFont",
+                                    cursor="hand2")
+        self.text_label.pack(side="left", pady=2)
+        for widget in (self, self.box, self.text_label):
+            widget.bind("<Button-1>", self.toggle, add="+")
+            widget.bind("<Enter>", self._enter, add="+")
+            widget.bind("<Leave>", self._leave, add="+")
+        self.box.bind("<FocusIn>", lambda e: self._set_focus(True), add="+")
+        self.box.bind("<FocusOut>", lambda e: self._set_focus(False), add="+")
+        self.box.bind("<space>", self.toggle, add="+")
+        self.box.bind("<Return>", self.toggle, add="+")
+        self.var.trace_add("write", lambda *_: self.paint())
+        self.paint()
+
+    # -- behaviour --
+    def toggle(self, _event=None):
+        self.box.focus_set()
+        self.var.set(not self.var.get())
+        if self.command:
+            self.command()
+
+    def _enter(self, _event=None):
+        self._hover = True
+        self.paint()
+
+    def _leave(self, _event=None):
+        self._hover = False
+        self.paint()
+
+    def _set_focus(self, state):
+        self._focus = state
+        self.paint()
+
+    # -- drawing --
+    def paint(self):
+        t, checked = self._theme, bool(self.var.get())
+        bg = self.cget("bg")  # the walker in apply_theme owns our background, we only copy it
+        self.box.configure(bg=bg)
+        self.text_label.configure(bg=bg, fg=t["fg"])
+        self.box.delete("all")
+        outline = t["accent"] if (checked or self._focus) else (t["fg"] if self._hover else t["trough"])
+        fill = t["accent"] if checked else t["field"]
+        corners = (8, 3, 12, 3, 17, 8, 17, 12, 12, 17, 8, 17, 3, 12, 3, 8)
+        self.box.create_polygon(*corners, smooth=True, width=2, outline=outline, fill=fill)
+        if checked:
+            self.box.create_line(6.5, 10.5, 9, 13.5, 14, 6.5, width=2, fill=t["accent_fg"],
+                                 capstyle="round", joinstyle="round")
+
+    def retheme(self, theme, scale):
+        self._theme = theme
+        self.text_label.configure(font=ui_font(max(8, round(10 * scale))))
+        self.paint()
+
+
 # ---------- GUI ----------
 class App:
     def __init__(self, root, start_minimized):
@@ -1676,7 +2131,14 @@ class App:
         self.scale = 1.0
         self._base_fonts = {}
         self._wraps = []
-        self._before = []
+        self._check_plan = []          # the 'Check if it works' steps, run one per timer tick
+        self._check_gaps = {"off": [], "on": []}
+        self._check_applied = False
+        self._check_reveal = False
+        self._look_min = None          # most see-through bar reading so far (see clear_look_is_lost)
+        self._look_ref = 0.0           # when that reading was taken
+        self._look_last = -1
+        self._tray_hwnd = None         # the window the effect was put on; a new one means Windows rebuilt the bar
         self.stats = load_stats()
         self._sess = {"on": 0.0, "black": 0.0}   # this session's totals
         self._last_stat_t = time.monotonic()
@@ -1720,6 +2182,7 @@ class App:
         self.restore_window_size()
         self.refresh_name()
         root.bind("<Configure>", self.on_resize)
+        root.bind("<Escape>", lambda e: self.hide_window())  # Escape = out of the way, like the X
         self.resolve_we()
         self.start_wallpaper_watcher()
         self.restore()  # recover from a previous crash while black
@@ -1734,369 +2197,642 @@ class App:
         self.tick()
 
     def build_ui(self):
-        f = ttk.Frame(self.root, padding=(16, 12))
-        f.pack(fill="both", expand=True)
-        self.title_label = ttk.Label(f, text="OLED Screensaver", font=("Segoe UI", 13, "bold"))
-        self.title_label.pack(anchor="w")
-        self.name_var = tk.StringVar(value="Remembered wallpaper (main screen): detecting...")
-        name_row = ttk.Frame(f)
-        name_row.pack(fill="x", pady=(4, 8))
-        self.name_label = ttk.Label(name_row, textvariable=self.name_var, wraplength=290)
-        self.name_label.pack(side="left")
-        ttk.Button(name_row, text="Details", command=self.show_details).pack(side="right")
-        self.warn_label = ttk.Label(name_row, text="! Problem - see Details", foreground="#e5534b", cursor="hand2")
+        """Build the window. Everything goes through the small helpers below (card, label, check, button, slider)
+        so colours, spacing, hover states and tooltips are identical everywhere, and so a theme change only has
+        to know about the handful of roles those helpers assign."""
+        global UI_FAMILY
+        UI_FAMILY = pick_ui_family(self.root)
+        self._sliders, self._checks, self._tooltips, self._wraps = [], [], [], []
+        self._last_startup_check = 0.0
+        self._fonts, self._font_bases = {}, {}
+        self._toast = self._toast_job = self._save_toast = None
+        self.scale = max(0.5, self.s["ui_scale"] / 100)
+        t = self.theme = THEMES["dark" if self.s["dark_mode"] else "light"]
+        for name, family, size in (("TkDefaultFont", UI_FAMILY, 10), ("TkTextFont", UI_FAMILY, 10),
+                                   ("TkMenuFont", UI_FAMILY, 10), ("TkHeadingFont", UI_FAMILY, 10),
+                                   ("TkFixedFont", "Consolas", 10)):
+            try:
+                tkfont.nametofont(name).configure(family=family, size=size)
+            except tk.TclError:
+                pass
+        self.root.configure(bg=t["bg"])
+
+        body = self.body = tk.Frame(self.root, bg=t["bg"])
+        body.pack(fill="both", expand=True)
+
+        # ----- header: what the app is, what it is doing, and the one thing you might need in a hurry -----
+        header = tk.Frame(body, bg=t["bg"])
+        header.pack(fill="x")
+        self.details_btn = self.button(header, "Details", self.show_details)
+        self.details_btn.pack(side="right")
+        self.warn_label = tk.Label(header, text="!  Problem - see Details", bg=t["bg"], fg=t["bad"],
+                                   font=self._font_for(10, bold=True), cursor="hand2")
+        self.warn_label.pack(side="right", padx=(0, 14))
+        self.warn_label._bd_role = "bad"
         self.warn_label.bind("<Button-1>", lambda e: self.show_details())  # only shown when something is wrong
+        self.title_label = tk.Label(header, text="OLED Screensaver", bg=t["bg"], fg=t["fg"],
+                                   font=self._font_for(17, bold=True))
+        self.title_label.pack(side="left")
+        tk.Label(header, text=f"v{APP_VERSION}", bg=t["bg"], fg=t["muted"], font=self._font_for(10)).pack(side="left", padx=(8, 0), pady=(5, 0))
 
-        tabs = ttk.Notebook(f)
-        tabs.pack(fill="both", expand=True)
-        (main_tab, wall_tab, black_tab, look_tab, display_tab, stats_tab, app_tab, details_tab, about_tab) = (
-            ttk.Frame(tabs, padding=12) for _ in range(9))
-        tabs.add(main_tab, text="Screensaver")
-        tabs.add(wall_tab, text="Wallpaper")
-        tabs.add(black_tab, text="While black")
-        tabs.add(look_tab, text="Appearance")
-        tabs.add(display_tab, text="Display")
-        tabs.add(stats_tab, text="Stats")
-        tabs.add(app_tab, text="App")
-        tabs.add(details_tab, text="Details")
-        tabs.add(about_tab, text="About")
-        self.tabs, self.wall_tab, self.details_tab, self.stats_tab = tabs, wall_tab, details_tab, stats_tab
-        self.display_tab = display_tab
+        state_row = tk.Frame(body, bg=t["bg"])
+        state_row.pack(fill="x", pady=(10, 0))
+        self.state_chip = tk.Label(state_row, text="Starting...", bg=t["card"], fg=t["muted"], relief="flat",
+                                   padx=10, pady=3, font=self._font_for(10, bold=True))
+        self.state_chip.pack(side="left")
+        self.state_chip._bd_role = "keep"  # set_chip owns its colour
+        self.name_var = tk.StringVar(value="Remembered wallpaper (main screen): detecting...")
+        self.name_label = tk.Label(state_row, textvariable=self.name_var, bg=t["bg"], fg=t["muted"],
+                                   font=self._font_for(10), anchor="w")
+        self.name_label.pack(side="left", padx=(12, 0))
+        self._wraps.append((self.name_label, 240))
+        self.name_label._bd_role = "good"
 
-        # ----- Wallpaper tab -----
-        self.build_restore_picker(wall_tab)
-        self.watch_var = tk.BooleanVar(value=self.s["watch_wallpaper"])
-        ttk.Checkbutton(wall_tab, text="Check what Wallpaper Engine shows in the background", variable=self.watch_var,
-                        command=self.on_change).pack(anchor="w", pady=(4, 0))
-        ttk.Label(wall_tab, text="Turn this off if you notice your screen flickering.").pack(anchor="w")
+        tabs = self.tabs = ttk.Notebook(body)
+        tabs.pack(fill="both", expand=True, pady=(12, 0))
+        self._tab_canvas = {}
+        pages = [self.scroll_tab(tabs, name) for name in
+                 ("Screensaver", "Wallpaper", "While black", "Appearance", "Display", "Stats", "App", "Details",
+                  "About")]
+        (main_tab, wall_tab, black_tab, look_tab, display_tab, stats_tab, app_tab, details_tab, about_tab) = \
+            (inner for _holder, inner in pages)
+        # what the notebook names when a tab is chosen is the page, not the frame you put widgets in
+        self.wall_tab, self.stats_tab, self.display_tab, self.details_tab = (pages[1][0], pages[5][0],
+                                                                             pages[4][0], pages[7][0])
 
         # ----- Screensaver tab -----
+        card = self.card(main_tab, "When to go black",
+                         "The screen goes black when you have not touched the mouse or keyboard for this long.")
         self.enabled = tk.BooleanVar(value=self.s["enabled"])
-        ttk.Checkbutton(main_tab, text="Enabled", variable=self.enabled, command=self.on_change).pack(anchor="w")
-        self.min_label = ttk.Label(main_tab, text="Changes Wallpaper to Black when no activity is detected",
-                                   wraplength=330)
-        self.min_label.pack(anchor="w", pady=(10, 0))
-        self.slider = tk.Scale(main_tab, from_=1, to=10, orient="horizontal", showvalue=True, tickinterval=1,
-                               length=200, label="Minutes of no activity", command=self.on_slide)
-        self.slider.set(self.s["minutes"])
-        self.slider.pack(fill="x")
-        self.slider.bind("<ButtonRelease-1>", lambda e: self.on_change())
-        self.on_slide(self.s["minutes"])
+        self.check(card, "Turn the screensaver on", self.enabled, self.on_change).pack(anchor="w")
+        self.slider = self.slider_for(card, "Minutes of no activity", 1, 10, self.s["minutes"],
+                                      on_change=self.on_change)
+        self.slider.pack(fill="x", pady=(8, 0))
+        self.min_label = self.label(card, "Changes Wallpaper to Black when no activity is detected", muted=True)
+        self.min_label.pack(anchor="w", pady=(2, 0))
+
+        card = self.card(main_tab, "Leave it alone when I'm busy")
         self.auto_pause = tk.BooleanVar(value=self.s["auto_pause"])
-        ttk.Checkbutton(main_tab, text="Auto-disable while gaming or watching video", variable=self.auto_pause,
-                        command=self.on_change).pack(anchor="w", pady=(8, 0))
-        ttk.Button(main_tab, text="Add programs that pause it...", command=self.edit_programs).pack(
-            anchor="w", pady=(6, 0))
+        self.check(card, "Pause while gaming or watching video", self.auto_pause, self.on_change).pack(anchor="w")
         self.call_var = tk.BooleanVar(value=self.s["call_pause"])
-        ttk.Checkbutton(main_tab, text="Also pause during calls (microphone or camera in use)",
-                        variable=self.call_var, command=self.on_change).pack(anchor="w", pady=(4, 0))
-        fade_row = ttk.Frame(main_tab)
-        fade_row.pack(anchor="w", pady=(8, 0))
+        self.check(card, "Pause during calls (microphone or camera in use)", self.call_var,
+                   self.on_change).pack(anchor="w", pady=(6, 0))
+        self.button(card, "Add programs to pause for...", self.edit_programs).pack(anchor="w", pady=(8, 0))
+
+        card = self.card(main_tab, "Fade and schedule",
+                         "Optional: ease the screen to black instead of switching, or run to a timetable.")
+        row = self.row(card)
+        row.pack(anchor="w")
         self.fade_on = tk.BooleanVar(value=self.s["fade_enabled"])
-        ttk.Checkbutton(fade_row, text="Fade to black over", variable=self.fade_on,
-                        command=self.on_change).pack(side="left")
+        self.check(row, "Fade to black over", self.fade_on, self.on_change).pack(side="left")
         self.fade_secs = tk.IntVar(value=self.s["fade_seconds"])
-        fade_spin = ttk.Spinbox(fade_row, from_=1, to=10, width=3, textvariable=self.fade_secs, command=self.on_change)
-        fade_spin.pack(side="left", padx=4)
-        fade_spin.bind("<FocusOut>", lambda e: self.on_change())
-        fade_spin.bind("<Return>", lambda e: self.on_change())
-        ttk.Label(fade_row, text="seconds").pack(side="left")
+        self.spin_for(row, self.fade_secs, 1, 10, 4).pack(side="left", padx=6)
+        self.label(row, "seconds", muted=True).pack(side="left")
         self.sched_on = tk.BooleanVar(value=self.s["schedule_enabled"])
-        ttk.Checkbutton(main_tab, text="Use a schedule", variable=self.sched_on, command=self.on_change).pack(
-            anchor="w", pady=(8, 0))
+        self.check(card, "Use a schedule", self.sched_on, self.on_change).pack(anchor="w", pady=(10, 0))
         self.sched_modes = [("different", "Use a different timeout during these hours"),
                             ("only", "Only run during these hours")]
         self.sched_mode_var = tk.StringVar(value=next(
             (label for key, label in self.sched_modes if key == self.s["schedule_mode"]), self.sched_modes[0][1]))
-        sched_combo = ttk.Combobox(main_tab, textvariable=self.sched_mode_var, state="readonly",
-                                   values=[label for _, label in self.sched_modes])
-        sched_combo.pack(fill="x")
-        sched_combo.bind("<<ComboboxSelected>>", lambda e: self.on_change())
-        times = ttk.Frame(main_tab)
-        times.pack(anchor="w", pady=(4, 0))
-        ttk.Label(times, text="From").pack(side="left")
+        combo = self.combo_for(card, self.sched_mode_var, [label for _, label in self.sched_modes], self.on_change)
+        combo.pack(fill="x", pady=(6, 0))
+        row = self.row(card)
+        row.pack(anchor="w", pady=(8, 0))
+        self.label(row, "From").pack(side="left")
         self.sched_start = tk.StringVar(value=self.s["schedule_start"])
-        start_entry = ttk.Entry(times, textvariable=self.sched_start, width=6)
-        start_entry.pack(side="left", padx=4)
-        ttk.Label(times, text="to").pack(side="left")
+        start_entry = self.entry_for(row, self.sched_start, 6)
+        start_entry.pack(side="left", padx=6)
+        self.label(row, "to").pack(side="left")
         self.sched_end = tk.StringVar(value=self.s["schedule_end"])
-        end_entry = ttk.Entry(times, textvariable=self.sched_end, width=6)
-        end_entry.pack(side="left", padx=4)
-        ttk.Label(times, text="  timeout (min)").pack(side="left")
+        end_entry = self.entry_for(row, self.sched_end, 6)
+        end_entry.pack(side="left", padx=6)
+        self.label(row, "timeout (min)").pack(side="left")
         self.sched_min = tk.IntVar(value=self.s["schedule_minutes"])
-        sched_spin = ttk.Spinbox(times, from_=1, to=60, width=3, textvariable=self.sched_min, command=self.on_change)
-        sched_spin.pack(side="left", padx=4)
+        sched_spin = self.spin_for(row, self.sched_min, 1, 60, 4)
+        sched_spin.pack(side="left", padx=6)
         for widget in (start_entry, end_entry, sched_spin):
             widget.bind("<FocusOut>", lambda e: self.on_change())
             widget.bind("<Return>", lambda e: self.on_change())
 
+        # ----- Wallpaper tab -----
+        card = self.card(wall_tab, "Go back to this wallpaper",
+                         "Wallpaper Engine keeps playing while the screen is black, so this is what comes back.")
+        self.build_restore_picker(card)
+        self.watch_var = tk.BooleanVar(value=self.s["watch_wallpaper"])
+        watch = self.check(wall_tab, "Check what Wallpaper Engine shows in the background", self.watch_var,
+                           self.on_change)
+        watch.pack(anchor="w", pady=(10, 0))
+        self.tip(watch, "Needed to remember the wallpaper to go back to. Turn it off if you notice flickering.")
+
         # ----- While black tab -----
-        ttk.Label(display_tab, text="Minimise windows on:").pack(anchor="w")
+        card = self.card(black_tab, "While the screen is black",
+                         "Everything here is undone the moment you move the mouse.")
+        self.restore_win = tk.BooleanVar(value=self.s["restore_windows"])
+        self.check(card, "Restore windows when I come back", self.restore_win, self.on_change).pack(anchor="w")
+        self.icons_var = tk.BooleanVar(value=self.s["hide_icons"])
+        self.check(card, "Hide desktop icons", self.icons_var, self.on_change).pack(anchor="w", pady=(6, 0))
+        self.tbblack_var = tk.BooleanVar(value=self.s["taskbar_while_black"])
+        self.check(card, "Hide the taskbar", self.tbblack_var, self.on_change).pack(anchor="w", pady=(6, 0))
+        row = self.row(card)
+        row.pack(anchor="w", pady=(6, 0))
+        self.sleep_on = tk.BooleanVar(value=self.s["sleep_enabled"])
+        self.check(row, "Then turn the display off after", self.sleep_on, self.on_change).pack(side="left")
+        self.sleep_min = tk.IntVar(value=self.s["sleep_minutes"])
+        spin = self.spin_for(row, self.sleep_min, 1, 240, 4)
+        spin.pack(side="left", padx=6)
+        self.label(row, "min", muted=True).pack(side="left")
+        spin.bind("<FocusOut>", lambda e: self.on_change())
+        spin.bind("<Return>", lambda e: self.on_change())
+
+        # ----- Appearance tab -----
+        card = self.card(look_tab, "This window")
+        self.dark = tk.BooleanVar(value=self.s["dark_mode"])
+        self.check(card, "Dark mode", self.dark, self.on_change).pack(anchor="w")
+        self.scale_slider = self.slider_for(card, "Text size", 70, 200, self.s["ui_scale"], 10, "%", self.on_scale)
+        self.scale_slider.pack(fill="x", pady=(10, 0))
+
+        card = self.card(look_tab, "Taskbar",
+                         "Windows has no setting for a clear taskbar, so this app asks for it directly and keeps "
+                         "asking: Windows paints its own look back over the bar now and then.")
+        self.taskbar = tk.BooleanVar(value=taskbar_hidden())  # ticked if the taskbar is already auto-hidden
+        self.check(card, "Hide the taskbar (auto-hide)", self.taskbar, self.on_taskbar).pack(anchor="w")
+        self.clear_var = tk.BooleanVar(value=self.s["taskbar_clear"])
+        clear_check = self.check(card, "Make the taskbar background clear", self.clear_var, self.on_clear_toggle)
+        clear_check.pack(anchor="w", pady=(8, 0))
+        self.tip(clear_check, "Strips away Windows' own taskbar material. Icons and clock stay sharp.")
+        self.tint = self.slider_for(card, "Taskbar tint (0 = crystal clear)", 0, 100, self.s["taskbar_opacity"],
+                                    1, "%", self.on_change)
+        self.tint.pack(fill="x", pady=(8, 0))
+        self.fade_var = tk.BooleanVar(value=self.s["taskbar_fade"])
+        fade_check = self.check(card, "...and fade the whole taskbar (most see-through)", self.fade_var,
+                                self.on_fade_toggle)
+        fade_check.pack(anchor="w", pady=(8, 0))
+        self.tip(fade_check, "Makes the entire taskbar window partly transparent - the see-through look, but the "
+                             "icons and clock go faint as well.")
+        self.fade_level = self.slider_for(card, "Taskbar visibility", 5, 100, self.s["taskbar_fade_level"],
+                                          1, "%", self.on_change)
+        self.fade_level.pack(fill="x", pady=(8, 0))
+        self.button(card, "Check if it works", self.check_taskbar_clear).pack(anchor="w", pady=(10, 0))
+        self.clear_note = self.label(card, "", muted=True)
+        self.clear_note.pack(anchor="w", pady=(6, 0))
+
+        # ----- Display tab -----
+        card = self.card(display_tab, "Which screen")
+        self.label(card, "Minimise windows on:").pack(anchor="w")
         self.display_options = self.minimise_options()
         device, label = next((o for o in self.display_options if o[0] == self.s["display"]), self.display_options[0])
         self.s["display"] = device
         self.display_var = tk.StringVar(value=label)
-        combo = ttk.Combobox(display_tab, textvariable=self.display_var, state="readonly",
-                             values=[lbl for _, lbl in self.display_options])
-        combo.pack(fill="x")
-        combo.bind("<<ComboboxSelected>>", lambda e: self.on_change())
+        combo = self.combo_for(card, self.display_var, [lbl for _, lbl in self.display_options], self.on_change)
+        combo.pack(fill="x", pady=(4, 0))
         self.combo = combo  # the display drop-down; refresh_display_choices() and the theme both need it
-        ttk.Label(display_tab, text="Go black on:").pack(anchor="w", pady=(8, 0))
+        self.label(card, "Go black on:").pack(anchor="w", pady=(10, 0))
         self.all_var = tk.BooleanVar(value=self.s["black_all_screens"])
         self.black_screen_var = tk.StringVar(value=self.s["black_screen"])
         self._black_options = self.black_screen_options()
         self.black_var = tk.StringVar(value="")
-        self.black_combo = ttk.Combobox(display_tab, textvariable=self.black_var, state="readonly",
-                                        values=[lbl for _, lbl in self._black_options])
-        self.black_combo.pack(fill="x")
-        self.black_combo.bind("<<ComboboxSelected>>", lambda e: self.on_black_choice())
-        self.black_hint = ttk.Label(display_tab, wraplength=330,
-                                    text="Press Test now (bottom of the window) to see which screen goes black.")
-        self.black_hint.pack(anchor="w")
-        self.restore_win = tk.BooleanVar(value=self.s["restore_windows"])
-        ttk.Checkbutton(black_tab, text="Restore windows when I come back", variable=self.restore_win,
-                        command=self.on_change).pack(anchor="w", pady=(6, 0))
-        self.icons_var = tk.BooleanVar(value=self.s["hide_icons"])
-        ttk.Checkbutton(black_tab, text="Hide desktop icons", variable=self.icons_var,
-                        command=self.on_change).pack(anchor="w", pady=(4, 0))
-        self.tbblack_var = tk.BooleanVar(value=self.s["taskbar_while_black"])
-        ttk.Checkbutton(black_tab, text="Hide the taskbar", variable=self.tbblack_var,
-                        command=self.on_change).pack(anchor="w", pady=(4, 0))
-        sleep_row = ttk.Frame(black_tab)
-        sleep_row.pack(anchor="w", pady=(4, 0))
-        self.sleep_on = tk.BooleanVar(value=self.s["sleep_enabled"])
-        ttk.Checkbutton(sleep_row, text="Then turn the display off after", variable=self.sleep_on,
-                        command=self.on_change).pack(side="left")
-        self.sleep_min = tk.IntVar(value=self.s["sleep_minutes"])
-        spin = ttk.Spinbox(sleep_row, from_=1, to=240, width=4, textvariable=self.sleep_min, command=self.on_change)
-        spin.pack(side="left", padx=4)
-        spin.bind("<FocusOut>", lambda e: self.on_change())
-        spin.bind("<Return>", lambda e: self.on_change())
-        ttk.Label(sleep_row, text="min").pack(side="left")
+        self.black_combo = self.combo_for(card, self.black_var, [lbl for _, lbl in self._black_options],
+                                          self.on_black_choice)
+        self.black_combo.pack(fill="x", pady=(4, 0))
+        self.black_hint = self.label(card, "Press Test now (bottom of the window) to see which screen goes black.",
+                                      muted=True)
+        self.black_hint.pack(anchor="w", pady=(4, 0))
+
+        card = self.card(display_tab, "My monitor", "Used for burn-in advice and to spot the built-in sensors.")
+        row = self.row(card)
+        row.pack(fill="x")
+        self.label(row, "My screen is:").pack(side="left")
+        self.panel_modes = [("auto", "Detect automatically"), ("oled", "OLED or QD-OLED"),
+                            ("lcd", "LCD (IPS, VA or TN)")]
+        self.panel_var = tk.StringVar(value=next(
+            (label for key, label in self.panel_modes if key == self.s["panel_type"]), self.panel_modes[0][1]))
+        panel_combo = self.combo_for(row, self.panel_var, [label for _, label in self.panel_modes],
+                                     self.on_display_option)
+        panel_combo.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        row = self.row(card)
+        row.pack(fill="x", pady=(8, 0))
+        self.label(row, "Model number:").pack(side="left")
+        self.display_model_var = tk.StringVar(value=self.s["display_model"])
+        model_entry = self.entry_for(row, self.display_model_var)
+        model_entry.pack(side="left", fill="x", expand=True, padx=8)
+        model_entry.bind("<FocusOut>", lambda e: self.on_display_option())
+        model_entry.bind("<Return>", lambda e: self.on_display_option())
+        self.display_model_var.trace_add("write", self._model_typed)  # update while you type, no need to press Enter
+        self.button(row, "Find instructions", self.on_display_option).pack(side="left")
+        row = self.row(card)
+        row.pack(fill="x", pady=(8, 0))
+        self.label(row, "That model is for:").pack(side="left")
+        self._target_options = [("", "Main screen")]
+        self.target_var = tk.StringVar(value="Main screen")
+        self.target_combo = self.combo_for(row, self.target_var, [lbl for _, lbl in self._target_options],
+                                           self.on_display_option)
+        self.target_combo.pack(side="left", fill="x", expand=True, padx=8)
+
+        card = self.card(display_tab, "Advice for this monitor")
+        holder = self.row(card)
+        holder.pack(fill="both", expand=True)
+        self.display_text = self.text_box(holder, "TkDefaultFont")
+        display_scroll = ttk.Scrollbar(holder, orient="vertical", command=self.display_text.yview)
+        self.display_text.configure(yscrollcommand=display_scroll.set)
+        self.display_text.pack(side="left", fill="both", expand=True)
+        display_scroll.pack(side="right", fill="y")
+        row = self.row(card)
+        row.pack(fill="x", pady=(10, 0))
+        self.button(row, "Detect again", self.refresh_display_info).pack(side="left")
+        self.button(row, "Look up my manual", self.lookup_manual).pack(side="left", padx=8)
+        self.button(row, "Apply recommended settings", self.apply_recommended).pack(side="left")
+        self.refresh_display_choices()
+
+        # ----- Stats tab -----
+        card = self.card(stats_tab, "Screen time")
+        self.stats_now = self.label(card, "")
+        self.stats_now.pack(anchor="w")
+        self.stats_view = self.label(card, "", mono=True)
+        self.stats_view.pack(anchor="w", pady=(8, 0))
+        self.stats_note = self.label(card, "Counts only while this app is running. 'Black' includes the time the "
+                                           "display is switched off.", muted=True)
+        self.stats_note.pack(anchor="w", pady=(8, 0))
+        self.button(card, "Reset statistics", self.reset_stats).pack(anchor="w", pady=(10, 0))
 
         # ----- App tab -----
-        ttk.Label(app_tab, text="Wallpaper Engine folder (auto-detected):").pack(anchor="w")
-        row = ttk.Frame(app_tab)
-        row.pack(fill="x")
+        card = self.card(app_tab, "Wallpaper Engine")
+        self.label(card, "Folder (found automatically):").pack(anchor="w")
+        row = self.row(card)
+        row.pack(fill="x", pady=(4, 0))
         self.path_var = tk.StringVar(value=self.s["we_dir"])
-        ttk.Entry(row, textvariable=self.path_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Browse", command=self.browse).pack(side="left", padx=(6, 0))
+        self.entry_for(row, self.path_var).pack(side="left", fill="x", expand=True)
+        self.button(row, "Browse", self.browse).pack(side="left", padx=(8, 0))
         self.startup = tk.BooleanVar(value=self.s["startup"])
-        ttk.Checkbutton(app_tab, text="Start with Windows (minimised)", variable=self.startup,
-                        command=self.on_change).pack(anchor="w", pady=(10, 0))
-        ttk.Label(about_tab, text=f"{APP_NAME}  -  version {APP_VERSION}").pack(anchor="w")
-        ttk.Label(about_tab, text=f"Made by {APP_AUTHOR}").pack(anchor="w")
-        ttk.Separator(about_tab).pack(fill="x", pady=10)
-        io_row = ttk.Frame(about_tab)
-        io_row.pack(anchor="w")
-        ttk.Button(io_row, text="Export settings", command=self.export_settings).pack(side="left")
-        ttk.Button(io_row, text="Import settings", command=self.import_settings).pack(side="left", padx=6)
-        ttk.Button(io_row, text="Reset to defaults", command=self.reset_settings).pack(side="left")
-        ttk.Separator(about_tab).pack(fill="x", pady=10)
-        ttk.Label(about_tab, text="Update address (a web page that lists the latest version):").pack(anchor="w")
-        self.update_url = tk.StringVar(value=self.s["update_url"])
-        url_entry = ttk.Entry(about_tab, textvariable=self.update_url)
-        url_entry.pack(fill="x")
-        url_entry.bind("<FocusOut>", lambda e: self.on_change())
-        url_entry.bind("<Return>", lambda e: self.on_change())
-        up_row = ttk.Frame(about_tab)
-        up_row.pack(anchor="w", pady=(4, 0))
-        ttk.Button(up_row, text="Check for updates", command=lambda: self.check_updates(manual=True)).pack(side="left")
-        self.update_startup = tk.BooleanVar(value=self.s["update_check_startup"])
-        ttk.Checkbutton(up_row, text="Check at startup", variable=self.update_startup,
-                        command=self.on_change).pack(side="left", padx=6)
-        self.update_note = ttk.Label(about_tab, text=f"You have version {APP_VERSION}.", wraplength=330)
-        self.update_note.pack(anchor="w", pady=(4, 0))
-        ttk.Separator(about_tab).pack(fill="x", pady=10)
-        self.install_note = ttk.Label(about_tab, text=self.install_status_text(), wraplength=330)
+        startup_check = self.check(card, "Start with Windows (minimised)", self.startup, self.on_change)
+        startup_check.pack(anchor="w", pady=(10, 0))
+        self.tip(startup_check, "Keeps the black-screen protection working after a restart - Windows updates "
+                                "reboot the PC, which would otherwise leave the taskbar and screensaver off.")
+        self.startup_note = self.label(card, "", role="bad")
+        self.startup_note.pack(anchor="w", pady=(6, 0))
+
+        card = self.card(app_tab, "On this PC")
+        self.install_note = self.label(card, self.install_status_text(), muted=True)
         self.install_note.pack(anchor="w")
-        install_row = ttk.Frame(about_tab)
-        install_row.pack(anchor="w", pady=(4, 0))
-        install_btn = ttk.Button(install_row, text="Install on this PC", command=self.install_clicked)
+        row = self.row(card)
+        row.pack(anchor="w", pady=(8, 0))
+        install_btn = self.button(row, "Install on this PC", self.install_clicked)
         install_btn.pack(side="left")
-        uninstall_btn = ttk.Button(install_row, text="Uninstall", command=self.uninstall_clicked)
-        uninstall_btn.pack(side="left", padx=6)
+        uninstall_btn = self.button(row, "Uninstall", self.uninstall_clicked)
+        uninstall_btn.pack(side="left", padx=8)
         if not FROZEN:  # installing needs the packaged .exe
             install_btn.state(["disabled"])
             uninstall_btn.state(["disabled"])
 
-        # ----- Appearance tab -----
-        self.dark = tk.BooleanVar(value=self.s["dark_mode"])
-        ttk.Checkbutton(look_tab, text="Dark mode", variable=self.dark, command=self.on_change).pack(anchor="w")
-        self.scale_slider = tk.Scale(look_tab, from_=70, to=200, resolution=10, orient="horizontal", showvalue=True,
-                                     length=200, label="Text size (%) - makes everything bigger or smaller")
-        self.scale_slider.set(self.s["ui_scale"])
-        self.scale_slider.pack(fill="x", pady=(8, 0))
-        self.scale_slider.bind("<ButtonRelease-1>", lambda e: self.on_scale())
-        ttk.Separator(look_tab).pack(fill="x", pady=8)
-        self.taskbar = tk.BooleanVar(value=taskbar_hidden())  # ticked if the taskbar is already auto-hidden
-        ttk.Checkbutton(look_tab, text="Hide the taskbar (auto-hide)", variable=self.taskbar,
-                        command=self.on_taskbar).pack(anchor="w")
-        self.clear_var = tk.BooleanVar(value=self.s["taskbar_clear"])
-        ttk.Checkbutton(look_tab, text="Make the taskbar background clear", variable=self.clear_var,
-                        command=self.on_clear_toggle).pack(anchor="w", pady=(10, 0))
-        self.tint = tk.Scale(look_tab, from_=0, to=100, orient="horizontal", showvalue=True, length=200,
-                             label="Taskbar tint (0 = crystal clear)")
-        self.tint.set(self.s["taskbar_opacity"])
-        self.tint.pack(fill="x")
-        self.tint.bind("<ButtonRelease-1>", lambda e: self.on_change())
-        self.fade_var = tk.BooleanVar(value=self.s["taskbar_fade"])
-        ttk.Checkbutton(look_tab, text="Fade the whole taskbar instead (experimental - icons fade too)",
-                        variable=self.fade_var, command=self.on_fade_toggle).pack(anchor="w", pady=(10, 0))
-        self.fade_level = tk.Scale(look_tab, from_=5, to=100, orient="horizontal", showvalue=True, length=200,
-                                   label="Taskbar visibility (%)")
-        self.fade_level.set(self.s["taskbar_fade_level"])
-        self.fade_level.pack(fill="x")
-        self.fade_level.bind("<ButtonRelease-1>", lambda e: self.on_change())
-        ttk.Button(look_tab, text="Check if it works", command=self.check_taskbar_clear).pack(
-            anchor="w", pady=(6, 0))
-        self.clear_note = ttk.Label(look_tab, text="", wraplength=330)
-        self.clear_note.pack(anchor="w", pady=(4, 0))
+        # ----- About tab -----
+        card = self.card(about_tab, "Settings file")
+        self.label(card, f"{APP_NAME}  -  version {APP_VERSION}  -  made by {APP_AUTHOR}").pack(anchor="w")
+        self.label(card, f"Your settings live in {SETTINGS_FILE}", muted=True).pack(anchor="w", pady=(4, 0))
+        row = self.row(card)
+        row.pack(anchor="w", pady=(8, 0))
+        self.button(row, "Export settings", self.export_settings).pack(side="left")
+        self.button(row, "Import settings", self.import_settings).pack(side="left", padx=8)
+        self.button(row, "Reset to defaults", self.reset_settings).pack(side="left")
 
-        # ----- Stats tab -----
-        self.stats_now = ttk.Label(stats_tab, text="", wraplength=330)
-        self.stats_now.pack(anchor="w")
-        self.stats_view = ttk.Label(stats_tab, text="", font="TkFixedFont", justify="left")
-        self.stats_view.pack(anchor="w", pady=(8, 0))
-        self.stats_note = ttk.Label(stats_tab, wraplength=330,
-                                    text="Counts only while this app is running. 'Black' includes the time the "
-                                         "display is switched off.")
-        self.stats_note.pack(anchor="w", pady=(8, 0))
-        ttk.Button(stats_tab, text="Reset statistics", command=self.reset_stats).pack(anchor="w", pady=(8, 0))
-
-        # ----- Display tab: monitor brand and model, burn-in advice, presence sensor -----
-        self.panel_modes = [("auto", "Detect automatically"), ("oled", "OLED or QD-OLED"),
-                            ("lcd", "LCD (IPS, VA or TN)")]
-        ttk.Separator(display_tab).pack(fill="x", pady=8)
-        panel_row = ttk.Frame(display_tab)
-        panel_row.pack(fill="x")
-        ttk.Label(panel_row, text="My screen is:").pack(side="left")
-        self.panel_var = tk.StringVar(value=next(
-            (label for key, label in self.panel_modes if key == self.s["panel_type"]), self.panel_modes[0][1]))
-        panel_combo = ttk.Combobox(panel_row, textvariable=self.panel_var, state="readonly",
-                                   values=[label for _, label in self.panel_modes])
-        panel_combo.pack(side="left", fill="x", expand=True, padx=6)
-        panel_combo.bind("<<ComboboxSelected>>", lambda e: self.on_display_option())
-        model_row = ttk.Frame(display_tab)
-        model_row.pack(fill="x", pady=(4, 0))
-        ttk.Label(model_row, text="Model number (optional):").pack(side="left")
-        self.display_model_var = tk.StringVar(value=self.s["display_model"])
-        model_entry = ttk.Entry(model_row, textvariable=self.display_model_var)
-        model_entry.pack(side="left", fill="x", expand=True, padx=6)
-        model_entry.bind("<FocusOut>", lambda e: self.on_display_option())
-        model_entry.bind("<Return>", lambda e: self.on_display_option())
-        self.display_model_var.trace_add("write", self._model_typed)  # update while you type, no need to press Enter
-        ttk.Button(model_row, text="Find instructions", command=self.on_display_option).pack(side="left")
-        target_row = ttk.Frame(display_tab)
-        target_row.pack(fill="x", pady=(4, 0))
-        ttk.Label(target_row, text="That model is for:").pack(side="left")
-        self._target_options = [("", "Main screen")]
-        self.target_var = tk.StringVar(value="Main screen")
-        self.target_combo = ttk.Combobox(target_row, textvariable=self.target_var, state="readonly",
-                                         values=[lbl for _, lbl in self._target_options])
-        self.target_combo.pack(side="left", fill="x", expand=True, padx=6)
-        self.target_combo.bind("<<ComboboxSelected>>", lambda e: self.on_display_option())
-        text_holder = ttk.Frame(display_tab)
-        text_holder.pack(fill="both", expand=True, pady=(8, 0))
-        self.display_text = tk.Text(text_holder, wrap="word", height=14, font="TkDefaultFont", relief="flat",
-                                    highlightthickness=0)
-        display_scroll = ttk.Scrollbar(text_holder, orient="vertical", command=self.display_text.yview)
-        self.display_text.configure(yscrollcommand=display_scroll.set)
-        self.display_text.pack(side="left", fill="both", expand=True)
-        display_scroll.pack(side="right", fill="y")
-        display_row = ttk.Frame(display_tab)
-        display_row.pack(fill="x", pady=(8, 0))
-        ttk.Button(display_row, text="Detect again", command=self.refresh_display_info).pack(side="left")
-        ttk.Button(display_row, text="Look up my manual", command=self.lookup_manual).pack(side="left", padx=6)
-        ttk.Button(display_row, text="Apply recommended settings", command=self.apply_recommended).pack(side="left")
-        self.refresh_display_choices()
+        card = self.card(about_tab, "Updates")
+        self.label(card, "Address of a web page that lists the latest version:").pack(anchor="w")
+        self.update_url = tk.StringVar(value=self.s["update_url"])
+        url_entry = self.entry_for(card, self.update_url)
+        url_entry.pack(fill="x", pady=(4, 0))
+        url_entry.bind("<FocusOut>", lambda e: self.on_change())
+        url_entry.bind("<Return>", lambda e: self.on_change())
+        row = self.row(card)
+        row.pack(anchor="w", pady=(8, 0))
+        self.button(row, "Check for updates", lambda: self.check_updates(manual=True)).pack(side="left")
+        self.update_startup = tk.BooleanVar(value=self.s["update_check_startup"])
+        self.check(row, "Check at startup", self.update_startup, self.on_change).pack(side="left", padx=8)
+        self.update_note = self.label(card, f"You have version {APP_VERSION}.", muted=True)
+        self.update_note.pack(anchor="w", pady=(6, 0))
 
         # ----- Details tab (shown right here - no pop-up window) -----
-        self.details_text = tk.Text(details_tab, wrap="word", height=12, font="TkFixedFont", relief="flat",
-                                    highlightthickness=0)
+        card = self.card(details_tab, "What this app can see", "Everything here is also written to the log file.")
+        self.details_text = self.text_box(card, "TkFixedFont")
         self.details_text.pack(fill="both", expand=True)
-        details_row = ttk.Frame(details_tab)
-        details_row.pack(fill="x", pady=(8, 0))
-        ttk.Button(details_row, text="Refresh", command=self.refresh_details).pack(side="left")
-        ttk.Button(details_row, text="Copy to clipboard", command=self.copy_details).pack(side="left", padx=6)
-        ttk.Button(details_row, text="Run health check", command=self.run_health_check).pack(side="left")
-        ttk.Button(details_row, text="Open log", command=self.open_log).pack(side="left", padx=6)
+        row = self.row(card)
+        row.pack(fill="x", pady=(10, 0))
+        self.button(row, "Refresh", self.refresh_details).pack(side="left")
+        self.button(row, "Copy to clipboard", self.copy_details).pack(side="left", padx=8)
+        self.button(row, "Run health check", self.run_health_check).pack(side="left")
+        self.button(row, "Open log", self.open_log).pack(side="left", padx=8)
 
-        # ----- always visible -----
-        self.status = ttk.Label(f, text="", wraplength=360)
-        self.status.pack(anchor="w", pady=(10, 0))
-        bottom = ttk.Frame(f)
-        bottom.pack(fill="x", pady=(8, 0))
-        self.test_btn = ttk.Button(bottom, text="Test now", command=self.test_now)
+        # ----- always visible: what it's doing right now, and the three things you press -----
+        status_row = tk.Frame(body, bg=t["bg"])
+        status_row.pack(fill="x", pady=(12, 0))
+        self.status = tk.Label(status_row, text="", bg=t["bg"], fg=t["fg"], justify="left", anchor="w",
+                               font=self._font_for(10))
+        self.status.pack(anchor="w")
+        self._wraps.append((self.status, 40))
+        self.status._bd_role = "muted"
+        bottom = tk.Frame(body, bg=t["bg"])
+        bottom.pack(fill="x", pady=(10, 0))
+        self.quit_btn = self.button(bottom, "Quit", self.quit)
+        self.quit_btn.pack(side="right")
+        self.credit = tk.Label(bottom, text=f"Made by {APP_AUTHOR}", bg=t["bg"], fg=t["muted"],
+                               font=self._font_for(9))
+        self.credit.pack(side="right", padx=(0, 14))
+        self.credit._bd_role = "muted"
+        self.test_btn = self.button(bottom, "Test now", self.test_now, primary=True)
         self.test_btn.pack(side="left")
-        self.snooze_btn = ttk.Button(bottom, text="Snooze 1h", command=self.toggle_snooze)
-        self.snooze_btn.pack(side="left", padx=(6, 0))
-        ttk.Button(bottom, text="Quit", command=self.quit).pack(side="right")
-        self.credit = ttk.Label(f, text=f"Made by Delay  -  v{APP_VERSION}")
-        self.credit.pack(pady=(10, 0))
-        self.combo = combo
-        self._wraps = [(self.min_label, 330), (self.name_label, 290), (self.status, 360),
-                       (self.clear_note, 330), (self.stats_note, 330), (self.wp_help, 330),
-                       (self.wp_current_label, 330), (self.update_note, 330),
-                       (self.install_note, 330), (self.black_hint, 330)]
+        self.snooze_btn = self.button(bottom, "Snooze 1h", self.toggle_snooze)
+        self.snooze_btn.pack(side="left", padx=(8, 0))
         self.apply_theme()
         tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
+        self.root.bind_all("<MouseWheel>", self.on_wheel)
+
+    def scroll_tab(self, parent, name):
+        """One page of the notebook. Settings go in the inner frame; if they are taller than the window, the
+        page scrolls instead of the window having to grow to the height of the longest tab."""
+        t = self.theme
+        holder = tk.Frame(parent, bg=t["bg"])
+        self.tabs.add(holder, text=name)
+        canvas = tk.Canvas(holder, bg=t["bg"], highlightthickness=0, bd=0, takefocus=0,
+                           width=int(430 * self.scale), height=int(370 * self.scale))
+        bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=t["bg"], padx=18, pady=14)
+        item = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def fit(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfigure(item, width=canvas.winfo_width())
+            if inner.winfo_reqheight() > canvas.winfo_height() + 1:  # only take space when it is needed
+                bar.pack(side="right", fill="y", before=canvas)
+            else:
+                bar.pack_forget()
+
+        inner.bind("<Configure>", fit)
+        canvas.bind("<Configure>", fit)
+        self._tab_canvas[str(holder)] = canvas
+        return holder, inner
+
+    def on_wheel(self, event):
+        """The wheel scrolls the page you are looking at, wherever the pointer is - except inside a text box
+        or a list, which scroll themselves. Over the row of tabs it moves between tabs instead."""
+        if event.widget is self.tabs:  # the pointer is on the tab row
+            step = 1 if event.delta < 0 else -1
+            count = len(self.tabs.tabs())
+            self.tabs.select((self.tabs.index("current") + step) % count)
+            return
+        widget = event.widget
+        while widget is not None and widget is not self.root:
+            if widget.winfo_class() in ("Text", "Listbox"):
+                return
+            widget = widget.master
+        canvas = self._tab_canvas.get(self.tabs.select())
+        if canvas:
+            canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    # ---------- the handful of widget makers everything else is built from ----------
+    def _font_for(self, size, bold=False, mono=False):
+        """A named font, so changing the 'Text size' setting resizes every label at once."""
+        key = (size, bool(bold), bool(mono))
+        if key not in self._fonts:
+            self._fonts[key] = tkfont.Font(family="Consolas" if mono else UI_FAMILY,
+                                           size=size, weight="bold" if bold else "normal")
+            self._font_bases[key] = size
+        return self._fonts[key]
+
+    def card(self, parent, title=None, note=None):
+        """A panel of settings with a heading. Returns the frame to pack controls into."""
+        t = self.theme
+        box = tk.Frame(parent, bg=t["card"], highlightthickness=1, highlightbackground=t["stroke"])
+        box.pack(fill="x", pady=(0, 12))
+        inner = tk.Frame(box, bg=t["card"], padx=16, pady=14)
+        inner.pack(fill="x")
+        inner._bd_card = True
+        if title:
+            self.label(inner, title, bold=True, size=12).pack(anchor="w")
+        if note:
+            self.label(inner, note, muted=True).pack(anchor="w", pady=(2, 6))
+        return inner
+
+    def row(self, parent):
+        """A horizontal strip inside a card (a checkbox with a number box next to it, a button group...)."""
+        frame = tk.Frame(parent, bg=self.theme["card"] if getattr(parent, "_bd_card", False) else self.theme["bg"])
+        frame._bd_card = getattr(parent, "_bd_card", False)
+        return frame
+
+    def label(self, parent, text, muted=False, bold=False, size=10, mono=False, slack=112, role=None):
+        """A label. 'slack' is how much of the window's width the margins take, so the text wraps to fit;
+        'role' is the colour it owns in the theme (see _colour_for)."""
+        t = self.theme
+        on_card = getattr(parent, "_bd_card", False)
+        widget = tk.Label(parent, text=text, bg=t["card"] if on_card else t["bg"],
+                          fg=t["muted"] if muted else t["fg"], font=self._font_for(size, bold, mono),
+                          justify="left", anchor="w", wraplength=int(340 * self.scale))
+        widget._bd_role = role or ("muted" if muted else "fg")
+        if slack:
+            self._wraps.append((widget, slack))
+        return widget
+
+    def check(self, parent, text, var, command=None):
+        widget = Check(parent, text, var, command)
+        widget.retheme(self.theme, self.scale)
+        self._checks.append(widget)
+        return widget
+
+    def button(self, parent, text, command, primary=False):
+        on_card = getattr(parent, "_bd_card", False)
+        style = ("Card.Primary.TButton" if on_card else "Primary.TButton") if primary else \
+            ("Card.TButton" if on_card else "TButton")
+        return ttk.Button(parent, text=text, command=command, style=style)
+
+    def entry_for(self, parent, var, width=None):
+        return ttk.Entry(parent, textvariable=var, width=width)
+
+    def combo_for(self, parent, var, values, command):
+        combo = ttk.Combobox(parent, textvariable=var, values=list(values), state="readonly")
+        combo.bind("<<ComboboxSelected>>", lambda e: command())
+        return combo
+
+    def spin_for(self, parent, var, from_, to, width):
+        spin = ttk.Spinbox(parent, from_=from_, to=to, width=width, textvariable=var, command=self.on_change)
+        spin.bind("<FocusOut>", lambda e: self.on_change())
+        spin.bind("<Return>", lambda e: self.on_change())
+        return spin
+
+    def slider_for(self, parent, label, from_, to, value, resolution=1, suffix="", on_change=None):
+        slider = Slider(parent, from_=from_, to=to, value=value, resolution=resolution, label=label,
+                        suffix=suffix, on_change=on_change)
+        slider.retheme(self.theme, self.scale)
+        self._sliders.append(slider)
+        return slider
+
+    def text_box(self, parent, font):
+        t = self.theme
+        box = tk.Text(parent, wrap="word", height=9, font=font, relief="flat", highlightthickness=1,
+                      highlightbackground=t["stroke"], bg=t["field"], fg=t["fg"], insertbackground=t["fg"],
+                      padx=10, pady=8, spacing2=2)
+        return box
+
+    def tip(self, widget, text):
+        self._tooltips.append(ToolTip(widget, text))
+
+    def set_chip(self, text, kind):
+        """The coloured pill in the header: the app's state at a glance, from across the room."""
+        colour = {"run": self.theme["good"], "black": self.theme["accent"], "paused": self.theme["warn"],
+                  "off": self.theme["muted"], "error": self.theme["bad"]}.get(kind, self.theme["muted"])
+        self.set_text(self.state_chip, text)
+        self.state_chip.config(fg=colour)
+
+    # the pill says in one word what the status line says in a sentence: (start of status) -> (word, colour)
+    CHIP_BY_STATUS = (("display is off", ("Display off", "black")), ("screen is black", ("Screen black", "black")),
+                      ("test:", ("Testing", "black")), ("fading", ("Fading", "black")),
+                      ("snoozed", ("Snoozed", "paused")), ("paused", ("Paused", "paused")),
+                      ("outside your schedule", ("Off schedule", "off")), ("disabled", ("Off", "off")),
+                      ("wallpaper engine not found", ("Needs setup", "error")),
+                      ("couldn't", ("Problem", "error")), ("error", ("Problem", "error")),
+                      ("windows didn't", ("Problem", "error")))
+
+    def set_status(self, text):
+        self.set_text(self.status, text)
+        head = text.lower()
+        for start, chip in self.CHIP_BY_STATUS:
+            if head.startswith(start):
+                self.set_chip(*chip)
+                return
+        if head.startswith("idle "):
+            self.set_chip("Watching", "run")
+        elif not head:
+            self.set_chip("Starting...", "off")
 
     def apply_theme(self):
-        t = self.theme = THEMES["dark" if self.dark.get() else "light"]
+        """Recolour the whole window from the current theme. ttk widgets are handled by the style table below;
+        plain Tk widgets are walked, and each one carries a small role name (_bd_role) saying which of the
+        theme's colours belongs to it, so no individual widget is named here."""
+        dark = bool(self.dark.get())
+        t = self.theme = THEMES["dark" if dark else "light"]
+        self.root.bd_theme = t  # tooltips read their colours from here when they appear
+        self.root.configure(bg=t["bg"])
+        self._style(t)
+        self._recolour(self.root, t["bg"], t["fg"])
+        for widget in self._sliders + self._checks:
+            widget.retheme(t, self.scale)
+        for opt, val in (("*TCombobox*Listbox.background", t["field"]), ("*TCombobox*Listbox.foreground", t["fg"]),
+                         ("*TCombobox*Listbox.selectBackground", t["accent"]),
+                         ("*TCombobox*Listbox.selectForeground", t["accent_fg"])):
+            self.root.option_add(opt, val)  # the drop-down list of a combobox is a plain Tk listbox
+        set_titlebar_dark(self.root, dark)
+
+    def _style(self, t):
+        """Every ttk colour and size, in one place."""
         style = ttk.Style(self.root)
         style.theme_use("clam")  # the only built-in theme that allows full recolouring
-        self.root.configure(bg=t["bg"])
+        normal = ui_font(max(8, round(10 * self.scale)))
         style.configure(".", background=t["bg"], foreground=t["fg"], fieldbackground=t["field"],
-                        bordercolor=t["trough"], lightcolor=t["bg"], darkcolor=t["bg"], troughcolor=t["trough"],
-                        focuscolor=t["bg"])
+                        bordercolor=t["stroke"], lightcolor=t["bg"], darkcolor=t["bg"], troughcolor=t["trough"],
+                        focuscolor=t["accent"], font=normal)
+        # tabs: a flat row of words; the chosen one sits on the card colour instead of being a raised bevel
+        style.configure("TNotebook", background=t["bg"], bordercolor=t["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
+        style.configure("TNotebook.Tab", background=t["bg"], foreground=t["muted"], padding=(13, 8),
+                        borderwidth=0, lightcolor=t["bg"], darkcolor=t["bg"], bordercolor=t["bg"],
+                        font=ui_font(max(8, round(10 * self.scale)), "bold"))
+        style.map("TNotebook.Tab", background=[("selected", t["card"])], foreground=[("selected", t["fg"])],
+                  bordercolor=[("selected", t["card"])], expand=[("selected", [])])
+        # checkboxes and buttons come in two flavours: on the window, and inside a card
+        for base in ("", "Card."):  # buttons look the same on the window and inside a card
+            style.configure(base + "TButton", background=t["button"], foreground=t["fg"], borderwidth=0,
+                            relief="flat", padding=(13, 7), focuscolor=t["hover"])
+            style.map(base + "TButton", background=[("active", t["hover"]), ("pressed", t["trough"]),
+                                                    ("disabled", t["button"])],
+                      foreground=[("disabled", t["muted"])])
+            style.configure(base + "Primary.TButton", background=t["accent"], foreground=t["accent_fg"],
+                            borderwidth=0, relief="flat", padding=(17, 7), focuscolor=t["accent"])
+            style.map(base + "Primary.TButton", background=[("active", lighten(t["accent"], 0.18)),
+                                                            ("pressed", lighten(t["accent"], -0.18)),
+                                                            ("disabled", t["trough"])],
+                      foreground=[("disabled", t["muted"])])
+        style.configure("TEntry", fieldbackground=t["field"], foreground=t["fg"], insertcolor=t["fg"],
+                        bordercolor=t["stroke"], padding=6, relief="flat")
+        style.map("TEntry", bordercolor=[("focus", t["accent"])])
+        style.configure("TSpinbox", fieldbackground=t["field"], foreground=t["fg"], insertcolor=t["fg"],
+                        background=t["button"], arrowcolor=t["fg"], bordercolor=t["stroke"], padding=6,
+                        relief="flat", arrowsize=11)
+        style.map("TSpinbox", bordercolor=[("focus", t["accent"])])
+        style.configure("TCombobox", fieldbackground=t["field"], background=t["button"], foreground=t["fg"],
+                        arrowcolor=t["fg"], bordercolor=t["stroke"], padding=6, relief="flat", arrowsize=13)
+        style.map("TCombobox", fieldbackground=[("readonly", t["field"])], foreground=[("readonly", t["fg"])],
+                  selectbackground=[("readonly", t["field"])], selectforeground=[("readonly", t["fg"])],
+                  bordercolor=[("focus", t["accent"]), ("readonly", t["stroke"])], arrowcolor=[("pressed", t["accent"])])
+        style.configure("TScrollbar", background=t["button"], troughcolor=t["bg"], bordercolor=t["bg"],
+                        arrowcolor=t["bg"], relief="flat", borderwidth=0, arrowsize=1, width=10,
+                        sliderrelief="flat")
+        style.map("TScrollbar", background=[("active", t["hover"])])
         style.configure("TFrame", background=t["bg"])
         style.configure("TLabel", background=t["bg"], foreground=t["fg"])
-        style.configure("TCheckbutton", background=t["bg"], foreground=t["fg"])
-        style.map("TCheckbutton", background=[("active", t["bg"])], foreground=[("active", t["fg"])],
-                  indicatorcolor=[("selected", t["good"]), ("!selected", t["field"])])
-        style.configure("TButton", background=t["button"], foreground=t["fg"], borderwidth=1)
-        style.map("TButton", background=[("active", t["trough"])])
-        style.configure("TEntry", fieldbackground=t["field"], foreground=t["fg"], insertcolor=t["fg"])
-        style.configure("TCombobox", fieldbackground=t["field"], background=t["button"], foreground=t["fg"],
-                        arrowcolor=t["fg"], selectbackground=t["field"], selectforeground=t["fg"])
-        style.map("TCombobox", fieldbackground=[("readonly", t["field"])], foreground=[("readonly", t["fg"])],
-                  selectbackground=[("readonly", t["field"])], selectforeground=[("readonly", t["fg"])])
-        # the dropdown list of the combobox is a plain Tk listbox
-        for opt, val in (("background", t["field"]), ("foreground", t["fg"]),
-                         ("selectBackground", t["trough"]), ("selectForeground", t["fg"])):
-            self.root.option_add(f"*TCombobox*Listbox.{opt}", val)
-        try:
-            popdown = f"{self.combo}.popdown.f.l"
-            self.root.tk.call(popdown, "configure", "-background", t["field"], "-foreground", t["fg"],
-                              "-selectbackground", t["trough"], "-selectforeground", t["fg"])
-        except tk.TclError:
-            pass  # popdown not created yet - the option_add above covers it
-        for scale in (self.slider, self.scale_slider, self.tint, self.fade_level):
-            scale.configure(bg=t["bg"], fg=t["fg"], troughcolor=t["trough"], activebackground=t["button"],
-                            highlightbackground=t["bg"])
-        self.name_label.configure(foreground=t["good"])
-        style.configure("TNotebook", background=t["bg"], bordercolor=t["trough"], lightcolor=t["bg"],
-                        darkcolor=t["bg"])
-        style.configure("TNotebook.Tab", background=t["button"], foreground=t["fg"], padding=(6, 5),
-                        bordercolor=t["trough"], lightcolor=t["button"], darkcolor=t["button"])
-        style.map("TNotebook.Tab", background=[("selected", t["field"]), ("active", t["trough"])],
-                  foreground=[("selected", t["fg"])])
-        style.configure("TSpinbox", fieldbackground=t["field"], foreground=t["fg"], background=t["button"],
-                        arrowcolor=t["fg"], insertcolor=t["fg"], bordercolor=t["trough"])
-        self.status.configure(foreground=t["muted"])
-        self.clear_note.configure(foreground=t["muted"])
-        self.stats_note.configure(foreground=t["muted"])
-        self.credit.configure(foreground=t["muted"])
-        self.update_note.configure(foreground=t["muted"])
-        self.install_note.configure(foreground=t["muted"])
-        self.black_hint.configure(foreground=t["muted"])
-        self.wp_current_label.configure(foreground=t["good"])
-        self.wp_listbox.configure(bg=t["field"], fg=t["fg"], selectbackground=t["trough"],
-                                  selectforeground=t["fg"])
-        self.details_text.configure(bg=t["field"], fg=t["fg"], insertbackground=t["fg"])
-        self.display_text.configure(bg=t["field"], fg=t["fg"], insertbackground=t["fg"])
-        set_titlebar_dark(self.root, self.dark.get())
+
+    def _colour_for(self, role, fallback):
+        """The colour a widget with this role should have in the current theme."""
+        if role in ("", "fg"):
+            return self.theme["fg"]
+        return self.theme.get(role, fallback)
+
+    def _recolour(self, parent, bg, fg):
+        """Apply the theme to every plain Tk widget, passing the right background down from parent to child."""
+        t = self.theme
+        for widget in parent.winfo_children():
+            if widget.winfo_name().startswith("popdown"):
+                continue  # a combobox drop-down: option_add covers it, recolouring it here would fight Tk
+            on_card = getattr(widget, "_bd_card", False)
+            child_bg, child_fg = (t["card"], t["fg"]) if on_card else (bg, fg)
+            try:
+                kind = widget.winfo_class()
+                if kind == "Frame":
+                    widget.configure(bg=child_bg)
+                elif kind == "Label":
+                    role = getattr(widget, "_bd_role", "")
+                    widget.configure(bg=child_bg)
+                    if role != "keep":
+                        widget.configure(fg=self._colour_for(role, child_fg))
+                elif kind == "Text":
+                    widget.configure(bg=t["field"], fg=t["fg"], insertbackground=t["fg"],
+                                     highlightbackground=t["stroke"], selectbackground=t["accent"],
+                                     selectforeground=t["accent_fg"])
+                elif kind == "Listbox":
+                    widget.configure(bg=t["field"], fg=t["fg"], highlightthickness=0,
+                                     selectbackground=t["accent"], selectforeground=t["accent_fg"])
+            except tk.TclError:
+                pass  # thrown away while we were walking
+            self._recolour(widget, child_bg, child_fg)
+
+    def toast(self, text, ms=1900):
+        """A small note near the bottom-right corner that goes away by itself: proof the app did something."""
+        if self._toast:
+            self._kill_toast()
+        t = self.theme
+        win = self._toast = tk.Toplevel(self.root)
+        win.wm_overrideredirect(True)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=text, bg=t["card"], fg=t["fg"], padx=14, pady=8, relief="flat", font=self._font_for(10, True),
+                 highlightthickness=1, highlightbackground=t["stroke"]).pack()
+        win.bind("<Button-1>", lambda e: self._kill_toast())  # click it away
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + self.root.winfo_width() - win.winfo_reqwidth() - 26
+        y = self.root.winfo_rooty() + self.root.winfo_height() - win.winfo_reqheight() - 58
+        win.wm_geometry(f"+{max(x, self.root.winfo_rootx() + 8)}+{max(y, self.root.winfo_rooty() + 8)}")
+        self._toast_job = self.root.after(ms, self._kill_toast)
+
+    def _kill_toast(self):
+        if self._toast_job:
+            self.root.after_cancel(self._toast_job)
+            self._toast_job = None
+        if self._toast:
+            try:
+                self._toast.destroy()
+            except tk.TclError:
+                pass
+            self._toast = None
+
+    def flash_saved(self):
+        """Settings are written the moment you change them; say so once you have stopped fiddling."""
+        if self._save_toast:
+            self.root.after_cancel(self._save_toast)
+        self._save_toast = self.root.after(800, lambda: self.toast("Saved"))
 
     def on_taskbar(self):
         want = self.taskbar.get()
@@ -2109,10 +2845,6 @@ class App:
         self.taskbar.set(actual)  # always show what Windows really has
         if actual != want:
             self.set_status("Windows didn't change the taskbar setting.")
-
-    def on_slide(self, value):
-        m = int(float(value))
-        self.min_label.config(text="Changes Wallpaper to Black when no activity is detected")
 
     def on_change(self):
         device = next((d for d, lbl in self.display_options if lbl == self.display_var.get()), "all")
@@ -2139,6 +2871,8 @@ class App:
             self._wp_now = None  # fall back to Wallpaper Engine's settings file
         save_settings(self.s)
         self.apply_theme()
+        self.refresh_startup_note()
+        self.flash_saved()
         self.apply_taskbar_clear()
         try:
             set_startup(self.s["startup"])
@@ -2156,6 +2890,8 @@ class App:
 
     def resolve_we(self):
         self.we_dir = find_we_dir(self.path_var.get().strip())
+        if self.we_dir and not self.path_var.get().strip():
+            self.path_var.set(str(self.we_dir))  # show what was found, not an empty box
         if self.we_dir:
             try:
                 ensure_black_project(self.we_dir)
@@ -2322,13 +3058,13 @@ class App:
             chosen = self.history[0][1]
         return chosen
 
-    def collect_screens(self, exe, only_key=None):
+    def collect_screens(self, exe, only_index=None):
         """Screens Wallpaper Engine knows about and what each shows right now: [[selector, path], ...].
-        With only_key, just the screen whose Wallpaper Engine key matches."""
+        With only_index, just the screen carrying that Wallpaper Engine number."""
         found = []
         try:
             for screen in screen_selectors(self.we_dir):
-                if only_key is not None and screen.get("key", "") != only_key:
+                if only_index is not None and we_screen_index(screen) != only_index:
                     continue
                 path = get_current_wallpaper(exe, selector=screen["selector"]) or screen["file"]
                 path = normalize_wallpaper_path(path)
@@ -2340,42 +3076,40 @@ class App:
         return found or None
 
     def black_selector(self):
-        """The Wallpaper Engine screen that goes black (and gets a clicked wallpaper): the one you chose, else the
-        main screen (None)."""
-        chosen = self.s["black_screen"]
-        if chosen and not self.s["black_all_screens"] and self.we_dir:
-            try:
-                for screen in screen_selectors(self.we_dir):
-                    if screen.get("key", "") == chosen:
-                        return screen["selector"]
-            except Exception:
-                pass
-        return None
+        """The Wallpaper Engine number of the screen that goes black (and gets a clicked wallpaper); None when every
+        screen is to be done at once."""
+        if self.s["black_all_screens"]:
+            return None
+        return screen_choice(self.s["black_screen"])
 
     def go_black(self):
         self.sample_wallpaper()
         exe = we_exe(self.we_dir)
         if not exe:
             return False
-        targets = [None]  # None = Wallpaper Engine's main (first) screen
         saved = self.wallpaper_before(LOOKBACK_SECONDS)
-        chosen = self.s["black_screen"]
-        if self.s["black_all_screens"] or chosen:
-            screens = self.collect_screens(exe, None if self.s["black_all_screens"] else chosen)
-            if screens:
-                saved, targets = screens, [w[0] for w in screens]
-            elif chosen and not self.s["black_all_screens"]:
-                log(f"the chosen screen {chosen!r} wasn't found - using the main screen instead")
+        every = self.s["black_all_screens"]
+        chosen = None if every else screen_choice(self.s["black_screen"])
+        screens = self.collect_screens(exe, None if every else chosen)
+        if screens:
+            saved, targets = screens, [w[0] for w in screens]
+        elif every or chosen in (None, 0):
+            targets = [None]  # None = Wallpaper Engine's main (first) screen
+        else:  # Wallpaper Engine did not list that screen; still send it to the screen you chose instead of
+            targets = [chosen]  # quietly blacking the first screen, which is the one you did not ask for
+            log(f"Wallpaper Engine did not list screen {chosen + 1} - sending the black screen to it anyway")
         if not saved:  # nothing recorded yet - ask Wallpaper Engine right now
-            now = get_current_wallpaper(exe)
+            now = get_current_wallpaper(exe, selector=targets[0])
             if now:
-                saved = [[None, normalize_wallpaper_path(now)]]
+                saved = [[targets[0], normalize_wallpaper_path(now)]]
             else:
                 try:
                     current = [w for w in current_wallpapers(self.we_dir) if BLACK_NAME not in str(w[1])]
                 except Exception:
                     current = []
-                saved = [[None, current[0][1]]] if current else None
+                saved = [[targets[0], current[0][1]]] if current else None
+        if saved and len(saved) == len(targets):  # every restored wallpaper goes back to its own screen
+            saved = [[targets[i], saved[i][1]] for i in range(len(saved))]
         saved = self.apply_restore_choice(saved)
         if not saved:
             return False
@@ -2496,9 +3230,6 @@ class App:
             self._text_cache[key] = text
             widget.config(text=text)
 
-    def set_status(self, text):
-        self.set_text(self.status, text)
-
     def refresh_name(self):
         choice = self.s["restore_choice"]
         if self.s["restore_mode"] == "fixed" and choice:
@@ -2559,24 +3290,27 @@ class App:
             return others + [[None, choice["file"]]]
         if self.s["black_screen"] and saved:  # one chosen screen: it gets the wallpaper you picked
             return [[w[0], choice["file"]] for w in saved]
-        return [[None, choice["file"]]]
+        return [[None if self.s["black_all_screens"] else screen_choice(self.s["black_screen"]), choice["file"]]]
 
     def build_restore_picker(self, win):
         """The wallpaper chooser, built into the given tab."""
-        box = ttk.Frame(win)
+        box = self.row(win)
         box.pack(fill="both", expand=True)
-        self.wp_help = ttk.Label(box, wraplength=330,
-                                 text="Click a wallpaper to apply it now. It also becomes the one your screen "
-                                      "goes back to after the black screen.")
+        self.wp_help = self.label(box, "Click a wallpaper to apply it now. It also becomes the one your screen "
+                                       "goes back to after the black screen.", muted=True)
         self.wp_help.pack(anchor="w")
         current = tk.StringVar()
-        self.wp_current_label = ttk.Label(box, textvariable=current, wraplength=330)
+        self.wp_current_label = self.label(box, "", role="good")
+        self.wp_current_label.configure(textvariable=current)
         self.wp_current_label.pack(anchor="w", pady=(4, 0))
         search = tk.StringVar()
-        ttk.Entry(box, textvariable=search).pack(fill="x", pady=(6, 0))
-        holder = ttk.Frame(box)
+        search_entry = self.entry_for(box, search)
+        search_entry.pack(fill="x", pady=(6, 0))
+        search_entry.bind("<Return>", lambda e: use_selected())
+        self.tip(search_entry, "Type to narrow the list, press Enter to apply the first match.")
+        holder = self.row(box)
         holder.pack(fill="both", expand=True, pady=6)
-        listbox = tk.Listbox(holder, height=9, highlightthickness=0, relief="flat", exportselection=False)
+        listbox = tk.Listbox(holder, height=6, highlightthickness=1, relief="flat", exportselection=False)
         self.wp_listbox = listbox
         scrollbar = ttk.Scrollbar(holder, orient="vertical", command=listbox.yview)
         listbox.configure(yscrollcommand=scrollbar.set)
@@ -2648,11 +3382,11 @@ class App:
             self.refresh_name()
 
         search.trace_add("write", refill)
-        row = ttk.Frame(box)
-        row.pack(fill="x")
-        ttk.Button(row, text="Automatic", command=use_auto).pack(side="left")
-        ttk.Button(row, text="Refresh list", command=lambda: (self.list_wallpapers(refresh=True), refill())
-                   ).pack(side="left", padx=6)
+        row = self.row(box)
+        row.pack(fill="x", pady=(6, 0))
+        self.button(row, "Go back to whatever was on", use_auto).pack(side="left")
+        self.button(row, "Refresh list", lambda: (self.list_wallpapers(refresh=True), refill())).pack(side="left",
+                                                                                                       padx=8)
         show_current()
         self._refill_wallpapers = refill  # filled the first time the Wallpaper tab is opened
 
@@ -2784,7 +3518,6 @@ class App:
         s = self.s
         self.enabled.set(s["enabled"])
         self.slider.set(s["minutes"])
-        self.on_slide(s["minutes"])
         self.auto_pause.set(s["auto_pause"])
         self.call_var.set(s["call_pause"])
         self.fade_on.set(s["fade_enabled"])
@@ -2897,9 +3630,13 @@ class App:
             black = we / "projects" / "myprojects" / BLACK_NAME / "project.json"
             add("OK" if black.exists() else "WARN", "Black wallpaper is in place" if black.exists() else
                 "Black wallpaper is missing (it is created automatically when the folder is writable)")
-        want, have = bool(self.s["startup"]), STARTUP_VBS.exists()
-        add("OK" if want == have else "WARN", "Start-with-Windows entry matches your setting" if want == have else
-            "Start-with-Windows entry doesn't match your setting")
+        want, how = bool(self.s["startup"]), startup_how()
+        if want == bool(how):
+            add("OK", f"Start with Windows: {'on (' + how + ')' if how else 'off'}")
+        else:
+            add("WARN", f"Start with Windows: you asked for {'on' if want else 'off'} but it is "
+                        f"{'on through the ' + how if how else 'off'}. Antivirus software often blocks this - "
+                        "allow the program there, then untick and tick the box in the App tab")
         add("OK" if self.tray else "WARN", "Tray icon is active" if self.tray else
             "No tray icon (rebuild with build_exe.bat to include it)")
         try:
@@ -2927,7 +3664,15 @@ class App:
             if link and manual and messagebox.askyesno(APP_NAME, f"Version {version} is available.\n"
                                                               "Open the download page?"):
                 webbrowser.open(link)
+        if time.monotonic() - self._last_startup_check > 20:  # a registry read, so not every second
+            self._last_startup_check = time.monotonic()
+            self.refresh_startup_note()
         self.update_warning()
+
+    def refresh_startup_note(self):
+        """Say it under the box when Windows did not take the start-with-Windows setting."""
+        text = startup_note() if self.s["startup"] and not startup_is_on() else ""
+        self.set_text(self.startup_note, text)
 
     def update_warning(self):
         bad = ERROR_COUNT > 0 or any(line.startswith("[FAIL]") for line in self._health)
@@ -2963,31 +3708,54 @@ class App:
         return ""
 
     def black_screen_options(self):
-        """[(key, label)] for 'Go black on': the main screen, all screens, and each screen Wallpaper Engine knows."""
-        options = [("main", "Main screen (Wallpaper Engine's first screen)"), ("all", "All my screens")]
-        if not self.we_dir:
-            return options
+        """[(key, label)] for 'Go black on': every screen you have, named after the monitor on it, plus 'all'.
+        Screen 1 is what Wallpaper Engine numbers 0, Screen 2 is its -monitor 1, and so on."""
         try:
-            screens = screen_selectors(self.we_dir)
+            count = len(windows_screens())
         except Exception:
-            return options
-        for number, screen in enumerate(screens, 1):
-            if screen.get("key", ""):
-                match = self._match_display(screen)
-                label = f"Screen {number}: showing '{screen['title']}'" + (f" - {match}" if match else "")
-                options.append((f"screen:{screen['key']}", label))
+            log_error("reading the displays")
+            count = 0
+        options = [("main", screen_choice_label(""))] if not count else [
+            ("main" if i == 0 else f"screen{i + 1}", screen_choice_label("" if i == 0 else f"screen{i + 1}"))
+            for i in range(count)]
+        options.append(("all", "All my displays"))
         return options
 
+    def _match_display(self, screen):
+        """'Display 2: ASUS XG27ACDMS' when Wallpaper Engine's screen id names a monitor model I recognise."""
+        found = re.search(r"(?i)DISPLAY#([A-Z0-9]{7})#", str(screen.get("key", "")))
+        if not found:
+            return ""
+        code = found.group(1).upper()
+        for info in self._displays:
+            if f"{info.get('brand_code', '')}{info.get('product_code', 0):04X}".upper() == code:
+                return f"Display {info.get('number') or '?'}: {display_title(info)}"
+        return ""
+
     def _black_key(self):
+        """The drop-down choice that matches the saved screen, so old settings (a Wallpaper Engine id, a Windows
+        display name) land on the right line."""
         if self.all_var.get():
             return "all"
-        return f"screen:{self.black_screen_var.get()}" if self.black_screen_var.get() else "main"
+        saved = str(self.black_screen_var.get() or "").strip()
+        if not saved or saved.lower() in ("main", "screen1"):
+            return "main"
+        return f"screen{screen_choice(saved) + 1}"
 
     def sync_black_combo(self):
-        label = next((l for k, l in self._black_options if k == self._black_key()), None)
+        key = self._black_key()
+        label = next((l for k, l in self._black_options if k == key), None)
         if label is None:  # a saved screen that isn't known right now (unplugged, or Wallpaper Engine not found)
             label = "Saved screen not found - the main screen will be used"
         self.black_var.set(label)
+
+
+
+
+
+
+
+
 
     def refresh_black_options(self):
         self._black_options = self.black_screen_options()
@@ -2995,9 +3763,11 @@ class App:
         self.sync_black_combo()
 
     def on_black_choice(self):
+        """Remember which screen to black out: '' is Wallpaper Engine's first screen, 'screen2' its second, and so
+        on. Friendly names are stored rather than a screen id, so the choice survives a monitor being moved."""
         key = next((k for k, l in self._black_options if l == self.black_var.get()), "main")
         self.all_var.set(key == "all")
-        self.black_screen_var.set(key.split(":", 1)[1] if key.startswith("screen:") else "")
+        self.black_screen_var.set("" if key in ("main", "all") else key)
         self.on_change()
 
     def _target_key(self):
@@ -3130,61 +3900,109 @@ class App:
 
     # ----- transparent taskbar, text size and window size -----
     def on_clear_toggle(self):
-        if self.clear_var.get():
-            self.fade_var.set(False)  # only one taskbar effect at a time
+        if self.clear_var.get() and taskbar_hidden():
+            self.show_clear_note("Your taskbar is set to auto-hide, so the clear look only shows in the thin strip "
+                                 "that appears at the screen edge. Untick 'Hide the taskbar (auto-hide)' above to see "
+                                 "it all the time.")
         self.on_change()
 
     def on_fade_toggle(self):
-        if self.fade_var.get():
-            self.clear_var.set(False)
         self.on_change()
 
     def _effect(self, on):
-        """Turn the selected taskbar effect on or off (the fade if it's ticked, otherwise the clear background)."""
-        if self.fade_var.get():
-            set_taskbar_fade(on, int(self.fade_level.get()))
-        else:
+        """Switch the taskbar look on or off. The two layers stack on purpose: the clear call strips away
+        Windows' own background material and the fade strips the haze that stays over it on 24H2 and newer, so
+        both together are what makes the bar really see-through. With nothing ticked the button still tries the
+        clear look, which is what it is there for."""
+        clear, fade = self.clear_var.get(), self.fade_var.get()
+        if not (clear or fade):
+            clear = True
+        if clear:
             set_taskbar_clear(on, int(self.tint.get()))
+        if fade:
+            set_taskbar_fade(on, int(self.fade_level.get()))
 
     def check_taskbar_clear(self):
-        """Compare the taskbar's colours without and with the effect, to see if Windows honours it."""
-        self.clear_note.config(text="Checking... (the taskbar will flicker for a second)")
-        try:
-            self._effect(False)
-        except Exception:
-            pass
-        self.root.after(600, self._check_step2)
-
-    def _check_step2(self):
-        self._before = sample_taskbar()
-        try:
-            self._effect(True)
-        except Exception as e:
-            self.clear_note.config(text=f"Couldn't call Windows: {e}")
+        """Ask Windows for the effect, then look at the screen to see whether it took. Without and with are
+        measured alternately (off, on, off, on, off, on) because a single before/after pair is fooled by a moving
+        wallpaper or a clock ticking in the bar - which is exactly what made this report a failure on builds where
+        the effect actually works."""
+        if self._check_plan:
             return
-        self.root.after(800, self._check_step3)
+        self._check_gaps, self._check_applied = {"off": [], "on": []}, False
+        self._check_reveal = not bar_is_shown() and taskbar_hidden()  # an unseen bar has no colours to read
+        plan = [(lambda: set_taskbar_hidden(False), 1300)] if self._check_reveal else []
+        for _ in range(3):
+            for on in (False, True):
+                plan.append((lambda on=on: self._effect_step(on), 1000))  # Windows repaints the bar late
+                plan.append((self._collect_gap, 0))
+        plan.append((self._finish_check, 0))
+        self._check_plan = plan
+        self.show_clear_note("Checking... the taskbar changes a few times"
+                             + (", and shows itself for a moment because it is set to auto-hide"
+                                if self._check_reveal else "") + ".")
+        self.root.after(60, self._check_step)
 
-    def _check_step3(self):
-        after = sample_taskbar()
-        diff = max((abs(a - b) for p, q in zip(self._before, after) for a, b in zip(p, q)), default=0)
-        fade = self.fade_var.get()
-        if not (fade or self.clear_var.get()):
-            try:
-                self._effect(False)  # it was only a test - put the taskbar back
-            except Exception:
-                pass
+    def _effect_step(self, on):
+        self._check_applied = on
+        self._effect(on)
+
+    def _check_step(self):
+        action, wait = self._check_plan.pop(0)
+        try:
+            action()
+        except Exception as e:
+            self._check_plan = []
+            self.show_clear_note(f"The check couldn't finish: {e}")
+            return
+        if self._check_plan:
+            self.root.after(wait or 60, self._check_step)
+
+    def _collect_gap(self):
+        gap = translucency_gap()
+        if gap >= 0:
+            self._check_gaps["on" if self._check_applied else "off"].append(gap)
+        done = len(self._check_gaps["off"]) + len(self._check_gaps["on"])
+        self.show_clear_note(f"Measuring... {done} of 6 readings"
+                             + (" (couldn't read the bar - is it hidden behind something?)" if gap < 0 else ""))
+
+    def _finish_check(self):
+        every = bool(self.clear_var.get() or self.fade_var.get())
+        self._effect(every)  # leave the bar as the settings say, not as the test left it
+        if self._check_reveal:
+            set_taskbar_hidden(True)  # auto-hide back the way you had it
+        off, on = median(self._check_gaps["off"]), median(self._check_gaps["on"])
         build = windows_build()
-        self._clear_result = f"{'fade' if fade else 'clear'}: colour change {diff}"
-        if diff >= 15:
-            self.clear_note.config(text=f"Windows accepted it (the taskbar's colours changed). Windows build {build}.")
-        elif fade:
-            self.clear_note.config(text=f"The fade didn't change the taskbar either (Windows build {build}). "
-                                        "Untick it. The 'Hide the taskbar' options still work.")
+        if off < 0 or on < 0:
+            self._clear_result = "couldn't read the taskbar"
+            self.show_clear_note(f"Nothing could be measured (Windows build {build}) - the bar's colours could not "
+                                 "be read. A full-screen game or a locked screen in the way will do that.")
+            return
+        seen = [g for g in self._check_gaps["on"] if g >= 0]
+        self._look_min, self._look_ref = (min(seen) if seen else None), time.monotonic()
+        mode = " + ".join(name for name, ticked in (("clear", self.clear_var.get()),
+                                                   ("fade", self.fade_var.get())) if ticked) or "clear"
+        self._clear_result = f"{mode}: {off} solid -> {on} see-through"
+        gain = round(off - on, 1)
+        if gain >= 8:
+            self.show_clear_note(f"Windows honours it on build {build}: the bar measures {off} (solid) without the "
+                                 f"{mode} and {on} (see-through) with it. Windows sometimes paints its own look back "
+                                 "over the bar, so this app checks every few seconds and re-applies it.")
+        elif off < 12:
+            self.show_clear_note(f"Can't tell on this desktop (build {build}): the wallpaper next to the bar is the "
+                                 f"same colour as the bar itself ({off} without, {on} with), so there is nothing to "
+                                 "compare against. Run this again with a bright wallpaper behind the taskbar.")
+        elif self.fade_var.get():
+            self.show_clear_note(f"Neither layer changed the bar on build {build} ({off} without, {on} with). Raise "
+                                 "'Taskbar visibility' back up a bit and check again; if it still does nothing, the "
+                                 "'Hide the taskbar' options are the dependable way to get the bar out of the way.")
         else:
-            self.clear_note.config(text=f"The taskbar didn't change, so Windows (build {build}) is ignoring the "
-                                        "request. Updates such as KB5132057 are reported to block taskbar "
-                                        "transparency tools. Try the fade option below, or the 'Hide the taskbar' "
-                                        "options.")
+            self.show_clear_note(f"Windows build {build} is not changing the bar ({off} without, {on} with - no "
+                                 "difference). Ticking the fade option as well usually does make it see-through, "
+                                 "because it uses a different Windows feature; 'Hide the taskbar' always works.")
+
+    def show_clear_note(self, text):
+        self.clear_note.config(text=text)
 
     def apply_taskbar_clear(self):
         clear, fade = self.s["taskbar_clear"], self.s["taskbar_fade"]
@@ -3199,15 +4017,60 @@ class App:
                 set_taskbar_fade(False)
         except Exception:
             pass
+        if clear != self._clear_applied:
+            self._look_min = None  # a different setting - learn what the new look measures from scratch
         self._clear_applied, self._fade_applied = clear, fade
+
+    def taskbar_rebuilt(self):
+        """True when Windows has made a new taskbar window since last time (Explorer restarted, a shell update,
+        the bar moved to another screen): whatever was put on the old window went away with it."""
+        hwnd = user32.FindWindowW("Shell_TrayWnd", None)
+        rebuilt = bool(hwnd and self._tray_hwnd and hwnd != self._tray_hwnd)
+        if hwnd:
+            self._tray_hwnd = hwnd
+        return rebuilt
+
+    def clear_look_is_lost(self):
+        """Has the bar gone solid again even though the effect is on? Windows paints its own look back over the
+        bar now and then, and since 26H2 it does so more often. What counts as solid is learned while running -
+        the most see-through reading seen so far is the reference - so nothing needs calibrating per desktop.
+        Says False (leaving it to the plain timer) whenever a reading would mean nothing: screen black, bar out
+        of sight, or colours that cannot be read."""
+        if self.is_black or self._fade_win is not None or not bar_is_shown():
+            return False
+        gap = translucency_gap()
+        if gap < 0:
+            return False
+        self._look_last = gap
+        if self._look_min is None or gap < self._look_min or time.monotonic() - self._look_ref > 600:
+            # The reference is the lowest reading seen lately, re-learned every ten minutes because the
+            # wallpaper behind the bar drifts over the hours.
+            self._look_min, self._look_ref = gap, time.monotonic()
+            return False
+        if gap <= self._look_min + 14:
+            return False
+        time.sleep(0.2)  # it looks solid: look again before re-applying, as one bright wallpaper frame can do this
+        again = translucency_gap()
+        if again >= 0:
+            self._look_last = gap = min(gap, again)
+        return gap > self._look_min + 14
 
     def reapply_taskbar_effects(self):
         now = time.monotonic()
-        if self._clear_applied and now - self._last_accent >= 30:  # re-applying the clear effect can make it blink
+        if not (self._clear_applied or self._fade_applied):
+            return
+        rebuilt, lost = self.taskbar_rebuilt(), self.clear_look_is_lost()
+        if rebuilt or lost or now - self._last_accent >= 30:  # re-applying can blink, so never just in case
             self._last_accent = now
-            set_taskbar_clear(True, self.s["taskbar_opacity"])
-        if self._fade_applied:
-            set_taskbar_fade(True, self.s["taskbar_fade_level"])  # only touches Windows if the fade was lost
+            if self._clear_applied:
+                set_taskbar_clear(True, self.s["taskbar_opacity"])
+            if self._fade_applied:
+                set_taskbar_fade(True, self.s["taskbar_fade_level"])  # only touches Windows if the fade was lost
+            if lost:
+                self._look_min = None  # measure the freshly applied look again
+                log(f"taskbar had gone solid again (measured {self._look_last}) - the effect was re-applied")
+            elif rebuilt:
+                log("Windows made a new taskbar window - the taskbar effect was re-applied")
 
     def apply_scale(self):
         """Scale all text (and so the whole window) by the 'Text size' setting."""
@@ -3221,33 +4084,34 @@ class App:
             base = self._base_fonts.setdefault(name, font.cget("size"))
             new = int(round(base * self.scale))
             font.configure(size=new if new else base)
-        self.title_label.configure(font=("Segoe UI", max(8, int(round(13 * self.scale))), "bold"))
+        for key, font in list(self._fonts.items()):  # the named fonts this window made for itself
+            try:
+                font.configure(size=max(7, int(round(self._font_bases[key] * self.scale))))
+            except tk.TclError:
+                del self._fonts[key]
 
     def refit(self):
         """Smallest allowed window = what the content needs at this text size; grow the window if it's smaller."""
-        for label, base in self._wraps:
-            label.configure(wraplength=int(base * self.scale))
         self.root.update_idletasks()
-        need_w, need_h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        # at a huge text size the content can outgrow the screen: the window must stay usable, and pages scroll
+        need_w = min(self.root.winfo_reqwidth(), self.root.winfo_screenwidth() - 40)
+        need_h = min(self.root.winfo_reqheight(), self.root.winfo_screenheight() - 80)
         self.root.minsize(need_w, need_h)
         cur_w, cur_h = self.root.winfo_width(), self.root.winfo_height()
         self.root.geometry(f"{max(cur_w, need_w)}x{max(cur_h, need_h)}")
         self.update_wraps()
 
     def update_wraps(self):
+        """Text uses the window's width: long sentences re-wrap when you drag the edge instead of leaving a
+        column of air beside them."""
         width = self.root.winfo_width()
         if width < 50:
             return
-        self.min_label.configure(wraplength=max(200, width - 80))
-        self.name_label.configure(wraplength=max(180, width - 130))
-        self.status.configure(wraplength=max(200, width - 60))
-        self.clear_note.configure(wraplength=max(200, width - 80))
-        self.stats_note.configure(wraplength=max(200, width - 80))
-        self.wp_help.configure(wraplength=max(200, width - 80))
-        self.wp_current_label.configure(wraplength=max(200, width - 80))
-        self.update_note.configure(wraplength=max(200, width - 80))
-        self.install_note.configure(wraplength=max(200, width - 80))
-        self.black_hint.configure(wraplength=max(200, width - 80))
+        for widget, slack in self._wraps:
+            try:
+                widget.configure(wraplength=max(int(180 * self.scale), width - slack))
+            except tk.TclError:
+                pass
 
     def restore_window_size(self):
         size = self.s.get("window_size")
@@ -3281,7 +4145,8 @@ class App:
         self.s["ui_scale"] = int(self.scale_slider.get())
         save_settings(self.s)
         self.apply_scale()
-        self.refit()
+        self.apply_theme()  # the tabs and buttons draw with these fonts too
+        self.refit()  # ...so only now is it known how big the window has to be
 
     # ----- extras: desktop icons, taskbar, display power, snooze, tray -----
     def _sleep_minutes(self):
@@ -3381,16 +4246,18 @@ class App:
         t = self.theme
         win = tk.Toplevel(self.root)
         win.title("Programs that pause the screensaver")
-        win.geometry("380x340")
+        win.geometry("420x360")
         win.configure(bg=t["bg"])
-        ttk.Label(win, wraplength=350,
+        ttk.Label(win, wraplength=390,
                   text="One program per line, for example mygame.exe. While any of them is running the "
                        "screensaver stays off. Games in Steam, Epic, GOG and Xbox folders are already "
-                       "detected.").pack(anchor="w", padx=10, pady=(10, 4))
+                       "detected.").pack(anchor="w", padx=14, pady=(14, 6))
         txt = tk.Text(win, height=10, font=("Consolas", max(7, round(10 * self.scale))), bg=t["field"], fg=t["fg"],
-                      insertbackground=t["fg"], relief="flat", highlightthickness=0)
-        txt.pack(fill="both", expand=True, padx=10)
+                      insertbackground=t["fg"], relief="flat", highlightthickness=1, highlightbackground=t["stroke"],
+                      padx=8, pady=6)
+        txt.pack(fill="both", expand=True, padx=14)
         txt.insert("1.0", "\n".join(self.s["extra_programs"]))
+        txt.focus_set()
         set_titlebar_dark(win, self.dark.get())
 
         def save():
@@ -3399,8 +4266,14 @@ class App:
             save_settings(self.s)
             self._scan_time = 0.0  # rescan right away
             win.destroy()
+            self.toast("Saved")
 
-        ttk.Button(win, text="Save", command=save).pack(side="right", padx=10, pady=8)
+        row = tk.Frame(win, bg=t["bg"])
+        row.pack(fill="x", padx=14, pady=10)
+        self.button(row, "Cancel", win.destroy).pack(side="right")
+        self.button(row, "Save", save, primary=True).pack(side="right", padx=8)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.bind("<Control-Return>", lambda e: save())
 
     def pause_reason(self):
         """Why the screensaver should stay off right now (game / video), or None."""
