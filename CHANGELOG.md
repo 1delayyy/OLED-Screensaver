@@ -9,6 +9,32 @@ right, the split between those builds is not.
 
 ---
 
+## 1.6.0 — 3 December 2026
+
+### Added
+
+- **Windows' own screensaver is now noticed, and gets out of the way.** Windows starts its own screensaver on the
+  same "nobody has touched anything" clock this app uses, and it draws on top of the black wallpaper: the panel goes
+  back to showing a picture a few minutes after this app gave it a rest, and the screensavers that hold a still
+  image, a logo or a clock in one corner are worse for an OLED than no screensaver at all. Nothing here saw that
+  happen. Now:
+  - the **Screensaver tab has a `Windows' own screensaver` card** that says, in one line, what the Windows settings
+    actually hold: which screensaver, after how long, and whether an administrator's policy chose it. A switch left
+    on with no screensaver chosen is reported as what it is — *nothing comes on top of the black screen* — instead
+    of being counted as a problem;
+  - **`Turn Windows' screensaver off`** writes the value the Settings panel writes, then reads it back, so the line
+    says what Windows really has rather than what it was asked for. Refusing the write and putting it straight back
+    are two different answers, and the app tells them apart and points at antivirus software for both;
+  - what was there before is kept, so the button becomes **`Put Windows' screensaver back`** and returns the same
+    screensaver on the same timer, right down to a setting that was never set at all. Uninstalling puts it back too;
+  - the **health check gained a line for it**: `[WARN]` when a Windows screensaver will come on top of the black
+    screen, `[OK]` when it will not;
+  - a screensaver that an administrator's policy chose is named as such, and the button says why it cannot touch it.
+- `selftest.py` closes a fourth door — it must not change your Windows screensaver setting — and checks that the
+  health check and the new card both say something true about it.
+
+---
+
 ## 1.5.0 — 3 December 2026
 
 ### Added

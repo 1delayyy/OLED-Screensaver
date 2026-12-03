@@ -34,7 +34,7 @@ except Exception:
     pystray = None
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -71,7 +71,8 @@ DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "panel_type": "auto",  # from older versions: one panel answer used for every screen
             "display_model": "", "display_model_target": "",
             "black_screen": "", "panel_overrides": {}, "panel_split_note": False,
-            "display_models": {}, "display_models_seeded": False}
+            "display_models": {}, "display_models_seeded": False,
+            "screensaver_saved": None}  # what Windows' own screensaver was set to before this app switched it off
 
 
 # ---------- log / one copy at a time ----------
@@ -156,7 +157,7 @@ def save_settings(s):
 
 PORTABLE_SKIP = {"we_dir", "window_size", "display", "restore_choice", "restore_mode", "display_model",
                  "display_model_target", "black_screen", "panel_overrides", "panel_split_note",
-                 "display_models"}  # specific to one PC
+                 "display_models", "screensaver_saved"}  # specific to one PC
 RANGES = {"minutes": (1, 10), "sleep_minutes": (1, 240), "ui_scale": (70, 200), "taskbar_opacity": (0, 100),
           "taskbar_fade_level": (5, 100), "fade_seconds": (1, 10), "schedule_minutes": (1, 60)}
 CHOICES = {"schedule_mode": ("different", "only"), "panel_type": ("auto", "oled", "lcd")}
@@ -323,6 +324,111 @@ def idle_seconds():
     ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
     now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
     return ((now - info.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+# ---------- Windows' own screensaver ----------
+# Windows starts its own screensaver on the same "nobody has touched anything" clock this app uses, and it draws
+# over the top of the black wallpaper - so the panel goes back to showing a picture, and the screensavers that hold
+# a still image, a logo or a clock in one corner are worse for an OLED than no screensaver at all. Nothing here is
+# clever: these are the same values the Settings panel writes, in the same place.
+SCREENSAVER_KEY = r"Control Panel\Desktop"
+SCREENSAVER_POLICY_KEY = r"Software\Policies\Microsoft\Windows\Control Panel\Desktop"
+STILL_SCREENSAVERS = ("logon", "photoscreensaver")  # a picture or photo held still, usually with a clock
+
+
+def _screensaver_values(key_path):
+    """What one registry place says about Windows' own screensaver: found, the raw on/off value, the .scr, minutes."""
+    found, active, exe, minutes = False, None, "", 0
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            found = True
+            try:
+                active = str(winreg.QueryValueEx(key, "ScreenSaveActive")[0]).strip()
+            except OSError:
+                pass
+            try:
+                exe = str(winreg.QueryValueEx(key, "SCRNSAVE.EXE")[0]).strip()
+            except OSError:
+                pass
+            try:
+                minutes = max(0, int(str(winreg.QueryValueEx(key, "ScreenSaveTimeOut")[0]).strip()) // 60)
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+    return {"found": found, "active": active, "exe": exe, "minutes": minutes}
+
+
+def windows_screensaver():
+    """What Windows says about its own screensaver: whether the switch is on, whether a screensaver is actually
+    chosen (Settings shows "(None)" when it is not), which one, after how long, and whether an administrator's
+    policy chose it, which this app cannot change. A screensaver only starts when one is chosen and the switch is
+    not explicitly off, so 'switched on' on its own does not mean anything covers the black screen."""
+    mine = _screensaver_values(SCREENSAVER_KEY)
+    held = _screensaver_values(SCREENSAVER_POLICY_KEY)
+    # a policy outranks what you picked yourself, if it says anything about the screensaver at all
+    policy = held["found"] and (held["active"] is not None or bool(held["exe"]))
+    chosen = held if policy else mine
+    stem = Path(chosen["exe"]).stem if chosen["exe"] else ""
+    on = chosen["active"] != "0" and bool(chosen["exe"])
+    return {"switched": chosen["active"] == "1", "chosen": bool(chosen["exe"]), "runs": on, "exe": chosen["exe"],
+            "name": stem.replace("_", " ").strip(), "minutes": chosen["minutes"], "policy": bool(policy),
+            "active": chosen["active"], "still": stem.lower() in STILL_SCREENSAVERS}
+
+
+def screensaver_verdict(state=None):
+    """Windows' own screensaver, judged: whether it will really come on top of the black screen, whether that is
+    worth a warning, and the one sentence that says so. Named after panel_verdict, doing the same job."""
+    st = state or windows_screensaver()
+    if st["runs"]:
+        which = st["name"] or "one you set in Windows"
+        after = f" after {st['minutes']} minute{'s' if st['minutes'] != 1 else ''}" if st["minutes"] else ""
+        held = " An administrator set it by policy, so this app cannot switch it off." if st["policy"] else ""
+        if st["still"]:
+            text = (f"Windows' own screensaver ({which}{after}) puts a still picture over the black screen - the "
+                    f"opposite of what this app is for.{held}")
+        else:
+            text = (f"Windows' own screensaver ({which}{after}) starts on top of the black screen, so the panel "
+                    f"shows that instead of black.{held}")
+        return {"runs": True, "warn": True, "text": text, "state": st}
+    if st["switched"] and not st["chosen"]:
+        return {"runs": False, "warn": False, "state": st,
+                "text": "Windows' own screensaver is set to on, but no screensaver is chosen, so nothing comes on "
+                        "top of the black screen"}
+    return {"runs": False, "warn": False, "state": st,
+            "text": "Windows' own screensaver is off, so nothing is going on top of the black screen"}
+
+
+def _screensaver_notice():
+    """WM_SETTINGCHANGE to every window, so Windows takes the new value up without a sign-out."""
+    try:
+        user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_wchar_p,
+                                              ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t)]
+        user32.SendMessageTimeoutW(wintypes.HWND(0xFFFF), 0x1A, 0, "ScreenSaveActive", 0x0002, 3000, None)
+    except Exception:
+        log_error("telling Windows the screensaver changed")
+
+
+def set_windows_screensaver(active="1"):
+    """Set Windows' own screensaver to on ("1") or off ("0"), or remove the value entirely ("") - the same thing
+    the Settings panel does. The .scr name is left where it is, so switching it back on gives the same one.
+    Returns what Windows says the setting is now, or None if it refused the write."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SCREENSAVER_KEY, 0,
+                            winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            if active:
+                winreg.SetValueEx(key, "ScreenSaveActive", 0, winreg.REG_SZ, str(active))
+            else:
+                try:
+                    winreg.DeleteValue(key, "ScreenSaveActive")
+                except OSError:
+                    pass
+    except OSError:
+        log_error(f"setting Windows' own screensaver to {active!r}")
+        return None
+    _screensaver_notice()
+    log(f"Windows' own screensaver set to {active or '(removed)'} by this app")
+    return _screensaver_values(SCREENSAVER_KEY)  # read it back rather than trusting the write
 
 
 # ---------- what Windows is doing to this session (lock, sleep, screens coming and going) ----------
@@ -1432,10 +1538,16 @@ def install_app():
 
 
 def undo_ui_changes():
-    """Put back anything this app changed on your desktop (icons, taskbar look)."""
+    """Put back anything this app changed on your desktop (icons, taskbar look, Windows' own screensaver)."""
     for undo in (lambda: set_taskbar_clear(False), lambda: set_taskbar_fade(False)):
         try:
             undo()
+        except Exception:
+            pass
+    saved = load_settings().get("screensaver_saved")  # only put it back if this app was the one that switched it off
+    if isinstance(saved, dict) and "active" in saved:
+        try:
+            set_windows_screensaver(str(saved["active"]))
         except Exception:
             pass
     try:
@@ -2518,8 +2630,8 @@ class App:
         (main_tab, wall_tab, black_tab, look_tab, display_tab, stats_tab, app_tab, details_tab, about_tab) = \
             (inner for _holder, inner in pages)
         # what the notebook names when a tab is chosen is the page, not the frame you put widgets in
-        self.wall_tab, self.stats_tab, self.display_tab, self.details_tab = (pages[1][0], pages[5][0],
-                                                                             pages[4][0], pages[7][0])
+        self.screensaver_tab, self.wall_tab = pages[0][0], pages[1][0]
+        self.stats_tab, self.display_tab, self.details_tab = (pages[5][0], pages[4][0], pages[7][0])
 
         # ----- Screensaver tab -----
         card = self.card(main_tab, "When to go black",
@@ -2574,6 +2686,15 @@ class App:
         for widget in (start_entry, end_entry, sched_spin):
             widget.bind("<FocusOut>", lambda e: self.on_change())
             widget.bind("<Return>", lambda e: self.on_change())
+
+        card = self.card(main_tab, "Windows' own screensaver",
+                         "Windows can start a screensaver of its own over the black screen, so the panel keeps "
+                         "showing a picture. This is what the Windows settings say right now.")
+        self.screensaver_note = self.label(card, "")
+        self.screensaver_note.pack(anchor="w")
+        self.screensaver_btn = self.button(card, "Turn Windows' screensaver off", self.on_screensaver_fix)
+        self.screensaver_btn.pack(anchor="w", pady=(8, 0))
+        self.refresh_screensaver_note()
 
         # ----- Wallpaper tab -----
         card = self.card(wall_tab, "Go back to this wallpaper",
@@ -3203,7 +3324,9 @@ class App:
 
     def on_tab_changed(self, _event=None):
         selected = self.tabs.select()
-        if selected == str(self.details_tab):
+        if selected == str(self.screensaver_tab):
+            self.refresh_screensaver_note()  # Windows may have put its own screensaver back since the window opened
+        elif selected == str(self.details_tab):
             self.refresh_details()
         elif selected == str(self.stats_tab):
             self.update_stats_view(force=True)
@@ -3916,11 +4039,13 @@ class App:
         add("OK" if self._watching_events else "WARN",
             "Watches Windows locking, sleeping and screen changes" if self._watching_events else
             "Can't listen for Windows events - sleep, unlock and unplugged screens are only noticed by the timer")
+        seen = screensaver_verdict()
+        add("WARN" if seen["warn"] else "OK", seen["text"])
         if self._displays:
             add("OK", "Panels: " + panel_summary(self._displays, self.s))
         else:
-            add("WARN", "No monitor has reported its details to Windows, so this app can't tell what kind of panel you "
-                        "have - press Detect again in the Display tab, or type the model number there")
+            add("WARN", "No monitor has reported its details to Windows, so this app can't tell what kind of panel "
+                        "you have - press Detect again in the Display tab, or type the model number there")
         try:
             probe = APP_DIR / ".write_test"
             probe.write_text("x")
@@ -3955,6 +4080,52 @@ class App:
         """Say it under the box when Windows did not take the start-with-Windows setting."""
         text = startup_note() if self.s["startup"] and not startup_is_on() else ""
         self.set_text(self.startup_note, text)
+
+    # ----- Windows' own screensaver, which can cover the black screen -----
+    def refresh_screensaver_note(self):
+        """The line by the button on the Screensaver tab: what Windows has set now, and what the button can do."""
+        seen = screensaver_verdict()
+        st, text = seen["state"], seen["text"]
+        if not st["runs"] and self.s.get("screensaver_saved"):
+            text = ("Windows' own screensaver is off because this app switched it off. The button here puts back "
+                    "exactly what was set before, including the same screensaver.")
+            label, usable = "Put Windows' screensaver back", True
+        elif st["policy"]:
+            label, usable = "An administrator's policy set it", False
+        elif st["runs"]:
+            label, usable = "Turn Windows' screensaver off", True
+        else:
+            label, usable = "Nothing to turn off", False
+        self.set_text(self.screensaver_note, text)
+        self.set_text(self.screensaver_btn, label)
+        if getattr(self, "_screensaver_usable", None) != usable:
+            self._screensaver_usable = usable
+            self.screensaver_btn["state"] = tk.NORMAL if usable else tk.DISABLED
+
+    def on_screensaver_fix(self):
+        """Switch Windows' own screensaver off, or put back what was there before this app moved it. Either way the
+        app then reports what Windows really has, not what it asked for."""
+        st = windows_screensaver()
+        if st["policy"] and st["runs"]:
+            messagebox.showwarning(APP_NAME, "An administrator's policy chose this screensaver, so this app cannot "
+                                             "change it.")
+            return
+        saved = self.s.get("screensaver_saved") or {}
+        turning_off = st["runs"]
+        if set_windows_screensaver("0" if turning_off else str(saved.get("active", "1"))) is None:
+            self.set_status("Windows refused to change its own screensaver setting - antivirus software does that.")
+            return
+        if windows_screensaver()["runs"] == turning_off:  # written, but Windows says nothing changed
+            self.set_status("Windows put its own screensaver straight back on - check your antivirus software.")
+            self.refresh_screensaver_note()
+            return
+        if turning_off:  # remember exactly what Windows had, so the button can put that same one back
+            self.s["screensaver_saved"] = {"active": st["active"] or "", "exe": st["exe"]}
+        else:
+            self.s["screensaver_saved"] = None
+        save_settings(self.s)
+        self.refresh_screensaver_note()
+        self.toast("Windows' screensaver is off" if turning_off else "Windows' screensaver is back on")
 
     def update_warning(self):
         bad = ERROR_COUNT > 0 or any(line.startswith("[FAIL]") for line in self._health)

@@ -5,10 +5,11 @@
 
 It runs from a throw-away copy of the program in your temp folder, so the settings file, statistics and log it
 writes are not the ones you use, and it starts with the screensaver switched off: nothing here can black your
-screen. Three doors are closed on purpose before the window is built - registering at logon, changing the taskbar,
-hiding your icons - because those reach into Windows itself and a test has no business doing that. It does ask
-Wallpaper Engine read-only questions (that is the health check working), and it may create the black wallpaper
-project in your Wallpaper Engine folder, which the program does on a normal start anyway.
+screen. Four doors are closed on purpose before the window is built - registering at logon, changing the taskbar,
+hiding your icons, switching Windows' own screensaver off - because those reach into Windows itself and a test has
+no business doing that. It does ask Wallpaper Engine read-only questions (that is the health check working), and it
+may create the black wallpaper project in your Wallpaper Engine folder, which the program does on a normal start
+anyway.
 
 Exit code is 0 when everything passed and 1 when something did not, so it can be run before a build.
 """
@@ -118,6 +119,7 @@ def prepare():
     module.set_taskbar_clear = lambda *a, **k: None  # must not change your taskbar
     module.set_taskbar_fade = lambda *a, **k: None
     module.set_desktop_icons = lambda *a, **k: None  # must not hide your desktop icons
+    module.set_windows_screensaver = lambda *a, **k: None  # must not touch your Windows screensaver setting
     settings = dict(module.DEFAULTS)
     settings.update({"enabled": False, "update_check_startup": False, "sleep_enabled": False, "ui_scale": 100})
     (WORK / "settings.json").write_text(json.dumps(settings), encoding="utf-8")  # load_settings keeps the copy
@@ -205,6 +207,13 @@ def main():
               f"{len(health)} checks")
         check("the health check says what kind of panel each screen has",
               any("Panels:" in line for line in health))
+        check("the health check says what Windows' own screensaver is doing",
+              any("Windows' own screensaver" in line for line in health))
+        state = module.windows_screensaver()
+        check("this app can read Windows' own screensaver setting", isinstance(state["runs"], bool),
+              f"runs={state['runs']} chosen={state['chosen']} {state['name']!r} after {state['minutes']} min")
+        check("the Screensaver tab says what Windows has set", len(app.screensaver_note.cget("text")) > 20,
+              app.screensaver_note.cget("text")[:50])
 
         # each screen judged on its own: two invented monitors, so this checks the same way on any PC
         oled = {"brand_code": "AUS", "brand": "ASUS", "name": "XG27ACDMS", "product_code": 0x271B,

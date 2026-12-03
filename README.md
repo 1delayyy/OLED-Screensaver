@@ -14,6 +14,9 @@ press a key. Nothing about Windows' own screensaver is touched.
 - **Puts everything back**: your wallpaper, your desktop icons, your taskbar, the windows you had open. A crash
   while black is undone on the next start.
 - **Turns the display off** a few minutes after going black, so the panel gets proper rest.
+- **Gets Windows' own screensaver out of the way**: Windows starts its own screensaver on that same idle clock, on
+  top of the black screen. The app reads what Windows has chosen, says whether it will really cover the black
+  screen, and switches it off with one click - keeping what was set there so it can be put back.
 - **Keeps the taskbar transparent** through Windows updates, sleep and unlock: it measures how see-through the bar
   actually is and re-applies the effect when Windows paints its own look back over it.
 - **Reports on each monitor separately**: it reads what every screen reports about itself (name, model code, the
@@ -69,6 +72,9 @@ Open the **Details** tab and press **Run health check**: it lists what it found,
 - **"Windows refused the autostart entry"** - antivirus software blocks autostart entries for programs it does not
   know, and this app deliberately does not try to sneak past that: allow the program in your antivirus software,
   then untick and tick the box again. An install to `%LocalAppData%\Programs` gives you a stable path to allow.
+- **The screen shows a picture again a few minutes after going black** - Windows' own screensaver is starting on top
+  of the black screen. The Screensaver tab names it and has a button to switch it off, and the health check says so
+  too.
 - **Nothing happens when idle** - check the schedule, the snooze timer, and that the pause-when-busy rules are not
   matching something in the foreground.
 
