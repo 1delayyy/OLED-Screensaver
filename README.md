@@ -16,8 +16,11 @@ press a key. Nothing about Windows' own screensaver is touched.
 - **Turns the display off** a few minutes after going black, so the panel gets proper rest.
 - **Keeps the taskbar transparent** through Windows updates, sleep and unlock: it measures how see-through the bar
   actually is and re-applies the effect when Windows paints its own look back over it.
-- **Reports on your monitors**: panel type and burn-in advice from the makers' manuals, per-model care options,
-  and how many hours have been spent black versus on.
+- **Reports on each monitor separately**: it reads what every screen reports about itself (name, model code, the
+  brightness range in its HDR data) and says which ones are OLED and which are LCD, with the evidence written out.
+  Only the OLED screens get the makers' care steps - panel cleaning, pixel shift, logo dimming - and a model number
+  or "this one is an OLED" answer you type belongs to that one screen, not to all of them. Plus how many hours have
+  been spent black versus on.
 - **Starts with Windows** (a value in your own Run key, no services or scheduled tasks), lives in the tray, and
   has a health check that says which part of it is not working and why.
 
@@ -76,7 +79,8 @@ it passed.
 ## How it is put together
 
 One file, `idle_black_app.py` - the interface, Wallpaper Engine's command line, the Windows calls for the taskbar,
-the monitors and the session. `selftest.py` drives it for testing; `make_icon.py` draws the tray and window icon.
+the monitors and the session. `selftest.py` drives it for testing; `make_icon.py` draws the tray and window icon;
+`CHANGELOG.md` lists what came in each version.
 The interface is built from a small colour table per theme and a handful of widgets (a slider, a checkbox, cards,
 scrolling pages), so a theme change recolours everything at once.
 

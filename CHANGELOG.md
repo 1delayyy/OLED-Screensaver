@@ -9,6 +9,43 @@ right, the split between those builds is not.
 
 ---
 
+## 1.5.0 — 3 December 2026
+
+### Added
+
+- **Every screen is now judged on its own, and the advice follows that.** Before, one *My screen is* answer was
+  applied to all your monitors, so an OLED main screen dragged an LCD second screen along with it: the Display tab
+  showed OLED care steps for a monitor that has no OLED panel to protect. Now each monitor is read separately, from
+  what it reports about itself, and only the screens that need care get the steps:
+  - the *Display* card has a **`This screen`** pick list; *Its panel is*, *Model number* and *Look up my manual* all
+    work on the screen you pick there, and each screen keeps its own answers (stored against the monitor's own
+    make-and-model code, so they survive a restart);
+  - a line under those rows says **what this app read in that particular monitor and how it knows** — e.g.
+    *What this app reads in MSI G272QPF E2: an LCD — its own HDR data says its darkest picture is 0.04 nits, which
+    needs a backlight behind the panel - that is an LCD*;
+  - the advice box prints each screen's own evidence, including the **darkest and brightest nits the monitor's HDR
+    data claims**, so the judgement can be checked rather than trusted; a screen the app reads as an LCD is told so
+    plainly (*no OLED care needed*), and each maker's menu steps are printed once, for the brands that need them;
+  - Details and the health check gained **`Panels: Display 1 (…) = LCD (reason); Display 2 (…) = OLED (reason)`**.
+- **A model number you type now belongs to one screen.** It used to be one box for the whole tab, so after you
+  switched to another monitor the previous screen's model number went on describing it. Typing is stored per screen
+  and the box refills when you pick a different one. A number left over from an older version is moved onto the
+  screen it was aimed at the first time 1.5.0 runs.
+
+### Changed
+
+- How a panel is recognised, in order: the monitor's own name saying OLED, the model being one of the known OLED
+  models (LG's list gained the UltraFine OLED Pro and matches its `…95…` OLED numbering), the maker's OLED naming
+  pattern, then the **darkest picture the monitor claims it can show** — at most 0.001 nits means an OLED panel,
+  0.01 nits or more means a backlight. Small figures are written out honestly (`0.00007 nits`, not `0.0001`).
+- Your own *Its panel is* answer still wins when it disagrees with the data, but the app says so: *you said it is an
+  OLED, and this app follows you, although its data says an LCD*.
+- The general OLED tips gained the warnings that matter most: a short clean daily is fine while the hour-long refresh
+  is only for when the monitor asks (about every 1,500–2,000 hours), and a refresh must never be interrupted by
+  cutting power. It also names the makers' own PC programs for the same settings.
+
+---
+
 ## 1.4.0 — 3 December 2026
 
 ### Added

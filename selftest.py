@@ -203,10 +203,46 @@ def main():
         check("the health check runs and mentions the Windows watcher",
               any("Watches Windows" in line or "Can't listen for Windows" in line for line in health),
               f"{len(health)} checks")
+        check("the health check says what kind of panel each screen has",
+              any("Panels:" in line for line in health))
+
+        # each screen judged on its own: two invented monitors, so this checks the same way on any PC
+        oled = {"brand_code": "AUS", "brand": "ASUS", "name": "XG27ACDMS", "product_code": 0x271B,
+                "number": 1, "primary": True, "hdr_min": 7.0052e-05, "hdr_max": 455.5}
+        lcd = {"brand_code": "MSI", "brand": "MSI", "name": "G272QPF E2", "product_code": 0x4CD3,
+               "number": 2, "primary": False, "hdr_min": 0.04, "hdr_max": 302.0}
+        plain = dict(app.s, panel_overrides={}, display_models={}, panel_type="auto")
+        both = module.build_display_report([oled, lcd], plain, False, 2)
+        check("the two screens are judged separately, each from its own data",
+              "XG27ACDMS is an OLED model from ASUS" in both and "needs a backlight" in both)
+        check("the makers' menu steps appear only for the screen that needs them",
+              "ON THE MONITOR ITSELF - ASUS" in both and "ON THE MONITOR ITSELF - MSI" not in both)
+        check("what a monitor reports about its brightness is written out honestly",
+              "darkest 0.00007 nits" in both and "darkest 0.04 nits" in both)
+        forced = module.build_display_report([oled, lcd],
+                                             dict(plain, panel_overrides={module.display_signature(lcd): "oled"}),
+                                             False, 2)
+        check("your own answer for one screen is obeyed, and said out loud",
+              "ON THE MONITOR ITSELF - MSI" in forced and "you said it is an OLED" in forced and
+              "no OLED care needed" not in forced)
+        typed = module.build_display_report([oled, lcd],
+                                            dict(plain, display_models={module.display_signature(oled): "PG32UCDM"}),
+                                            False, 2)
+        rows = {number: next(line for line in typed.splitlines() if line.startswith(f"DISPLAY {number}"))
+                for number in (1, 2)}
+        check("a model number describes only the screen it was typed for",
+              "PG32UCDM" in rows[1] and "PG32UCDM" not in rows[2], f"{rows[1][:38]} | {rows[2][:38]}")
+        check("the panel summary names every screen this app can see",
+              all(f"Display {d.get('number')}" in module.panel_summary(app._displays, app.s) for d in app._displays),
+              module.panel_summary(app._displays, app.s)[:60])
+        if app._displays:
+            check("the Display tab says what it read from the screen you picked",
+                  "What this app reads in" in app.panel_note.cget("text"), app.panel_note.cget("text")[:50])
         app.refresh_details()
         details = app.details_text.get("1.0", "end")
         check("the Details page fills itself in", len(details) > 300 and "events this session" in details,
               f"{len(details)} characters")
+        check("the Details page lists the panels it read", "Panels: Display" in details)
         check("the autostart note is still wired up", isinstance(module.startup_note(), str))
         check("nothing was logged as an error", module.ERROR_COUNT == 0, f"{module.ERROR_COUNT} error(s)")
         check("the temp settings were written, not yours", (WORK / "settings.json").exists())

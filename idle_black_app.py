@@ -34,7 +34,7 @@ except Exception:
     pystray = None
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -67,7 +67,11 @@ DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "schedule_enabled": False, "schedule_mode": "different", "schedule_start": "22:00",
             "schedule_end": "07:00", "schedule_minutes": 5, "black_all_screens": False,
             "update_url": "", "update_check_startup": False,
-            "watch_wallpaper": True, "panel_type": "auto", "display_model": "", "display_model_target": "", "black_screen": ""}
+            "watch_wallpaper": True,
+            "panel_type": "auto",  # from older versions: one panel answer used for every screen
+            "display_model": "", "display_model_target": "",
+            "black_screen": "", "panel_overrides": {}, "panel_split_note": False,
+            "display_models": {}, "display_models_seeded": False}
 
 
 # ---------- log / one copy at a time ----------
@@ -150,7 +154,9 @@ def save_settings(s):
     SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
 
 
-PORTABLE_SKIP = {"we_dir", "window_size", "display", "restore_choice", "restore_mode", "display_model", "display_model_target", "black_screen"}  # specific to one PC
+PORTABLE_SKIP = {"we_dir", "window_size", "display", "restore_choice", "restore_mode", "display_model",
+                 "display_model_target", "black_screen", "panel_overrides", "panel_split_note",
+                 "display_models"}  # specific to one PC
 RANGES = {"minutes": (1, 10), "sleep_minutes": (1, 240), "ui_scale": (70, 200), "taskbar_opacity": (0, 100),
           "taskbar_fade_level": (5, 100), "fade_seconds": (1, 10), "schedule_minutes": (1, 60)}
 CHOICES = {"schedule_mode": ("different", "only"), "panel_type": ("auto", "oled", "lcd")}
@@ -1497,7 +1503,10 @@ OLED_MODELS = {
              "PG39WCDM", "PG49WCD", "PG27UCDM", "XG27AQDMG", "XG27ACDMS", "XG27ACDNG", "PG42UQ", "PG48UQ", "PA32DC",
              "PA32UCDM"),
     "LG": ("27GR95QE", "45GR95QE", "32GS95UE", "39GS95QE", "34GS95QE", "39GX950B", "34GX90SB", "32GX870B",
-           "45GX950A"),
+           "45GX950A", "32HQ95QC",
+           # LG's OLED monitors are the "…95…" ones (27GR95QE, 32GS95UE, 45GX950A, 32HQ95QC UltraFine OLED Pro);
+           # its LCD UltraGears use other numbers (27GP850, 32GK95UF…).
+           "GR95", "GS95", "GX95", "HQ95"),
     "Samsung": ("G80SD", "G81SF", "G60SD", "G61SD", "G85SB", "G95SC", "G93SC"),
     "Dell": ("AW3423DW", "AW3423DWF", "AW3225QF", "AW2725DF", "AW3425DW", "AW3425DWM", "AW2725Q", "AW3426DW",
              "AW3926QW"),
@@ -1614,11 +1623,18 @@ OLED_PATTERNS = [("ASUS", r"^(PG|XG|VG|PA)\d{2}[A-Z]{1,2}[CQ]D[A-Z]{0,3}$")]
 GENERIC_OLED_TIPS = [
     "In the monitor's own menu, look for a section called OLED Care, Panel Care, OLED Panel Maintenance or Screen "
     "Maintenance.",
-    "Turn on pixel shift (also called Screen Move or Pixel Orbiting) and any screen saver or static-screen dimming.",
-    "Run the pixel refresh / pixel cleaning when it asks and whenever you stop using the monitor.",
+    "Turn on pixel shift (also called Screen Move, Screen Relocation or Pixel Orbiting) and any screen saver, static "
+    "screen or logo dimming you find there.",
+    "Leave the automatic cleaning alone so it can run: most makers switch it on for you after about four hours of use, "
+    "once the monitor is off or in standby.",
+    "A short clean (a few minutes) is fine once a day. A long refresh - Samsung, Dell and Philips offer one that takes "
+    "about an hour - only when the monitor asks for it, usually after 1,500 to 2,000 hours of use.",
+    "Never switch the monitor off or unplug it while a refresh is running. Start one when you're done for the day.",
     "Leave the monitor plugged in, and in standby overnight, so its automatic refresh can run. Don't switch it off "
     "at the wall.",
-    "Keep brightness moderate and avoid leaving bright static windows on screen for hours."]
+    "Keep brightness moderate and avoid leaving bright static windows on screen for hours.",
+    "Most makers have a PC program for the same settings: ASUS DisplayWidget Center, LG OnScreen Control, MSI Gaming "
+    "Intelligence, Dell Display Manager, Gigabyte Control Center, Philips SmartControl."]
 
 # What this app can do for an OLED screen.
 RECOMMENDED_OLED = {"enabled": True, "minutes": 2, "hide_icons": True, "taskbar_while_black": True,
@@ -1813,21 +1829,77 @@ def display_title(info, model_text=""):
     return name if name.upper().startswith(brand.upper()) else f"{brand} {name}"
 
 
-def classify_panel(info, model_text, mode="auto"):
-    """('oled' | 'lcd' | 'unknown', why) for one monitor. `mode` is the 'My screen is' choice."""
-    if mode == "oled":
-        return "oled", "you said it is an OLED"
-    if mode == "lcd":
-        return "lcd", "you said it is an LCD"
+def nits_text(value):
+    """A brightness figure as a person reads it - including the tiny numbers an OLED's own data gives,
+    which must not be rounded to '0.0001'."""
+    if value is None:
+        return "not stated"
+    if value >= 1:
+        return f"{value:.0f}"
+    if value >= 0.01:
+        return f"{value:.2f}"
+    return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
+
+
+def display_signature(info):
+    """A label that means one particular monitor: its make code and its model code together. Two identical
+    monitors give the same label, which is right - identical models have identical panels."""
+    return f"{info.get('brand_code', '')}{info.get('product_code', 0):04X}"
+
+
+def clean_panel_overrides(raw):
+    """The per-screen 'Its panel is' answers, keeping only this app's own words."""
+    clean = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(key, str) and value in ("oled", "lcd"):
+                clean[key[:24]] = value
+    return clean
+
+
+def panel_mode(settings, info):
+    """What you told this app about one particular screen: 'auto', 'oled' or 'lcd'."""
+    return clean_panel_overrides(settings.get("panel_overrides")).get(display_signature(info), "auto")
+
+
+def clean_display_models(raw):
+    """The model numbers you typed in, each kept against the screen it was typed for."""
+    clean = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                clean[key[:24]] = value.strip()[:60]
+    return clean
+
+
+def panel_summary(displays, settings):
+    """Every screen on one line: what this app treats it as, and how it knows. Used by the health check and the
+    Details tab, so a question like 'is it really detecting the panels?' can be answered from what's on screen."""
+    if not displays:
+        return "nothing has reported to Windows yet"
+    words = {"oled": "OLED", "lcd": "LCD", "unknown": "not sure"}
+    label = {"oled": "an OLED", "lcd": "an LCD", "unknown": "not sure what it is"}
+    parts = []
+    for info in displays:
+        verdict = panel_verdict(info, info.get("name", ""), panel_mode(settings, info))
+        reason = (verdict["detected_why"] if verdict["mode"] == "auto" else
+                  f"you said it is {label[verdict['kind']]}; its own data says {label[verdict['detected']]}")
+        parts.append(f"Display {info.get('number') or '?'} ({display_title(info)}) = "
+                     f"{words[verdict['kind']]} ({reason})")
+    return "; ".join(parts)
+
+
+def detect_panel(info, model_text=""):
+    """What Windows' own data says one monitor's panel is, with the reason: ('oled'|'lcd'|'unknown', why)."""
     text = model_text or info.get("name", "")
     model = _norm(text)
     if "OLED" in model:
-        return "oled", "its name says OLED"
+        return "oled", "its own name says OLED"
     brand = info.get("brand", "")
     for owner in ([brand] if brand else list(OLED_MODELS)):
         for fragment in OLED_MODELS.get(owner, ()):
             if _norm(fragment) in model:
-                return "oled", f"{fragment} is a known OLED model"
+                return "oled", f"{fragment} is an OLED model from {owner}"
     for owner, pattern in OLED_PATTERNS:
         if brand in ("", owner):
             for word in re.findall(r"[A-Z0-9]+", str(text).upper()):
@@ -1836,11 +1908,28 @@ def classify_panel(info, model_text, mode="auto"):
     hdr_min = info.get("hdr_min")
     if hdr_min is not None:
         if hdr_min <= 0.001:
-            return "oled", (f"its HDR data says its darkest picture is {hdr_min:.4f} nits - only OLED screens "
-                            "(and a few mini-LED ones) go that dark")
+            return "oled", (f"its own HDR data says its darkest picture is {nits_text(hdr_min)} nits, and only an "
+                            "OLED gets that dark - a backlight, however good, cannot")
         if hdr_min >= 0.01:
-            return "lcd", f"its HDR data says its darkest picture is {hdr_min:.2f} nits, typical of an LCD"
+            return "lcd", (f"its own HDR data says its darkest picture is {nits_text(hdr_min)} nits, which needs a "
+                           "backlight behind the panel - that is an LCD")
     return "unknown", "it isn't in my list of OLED models and its data doesn't say"
+
+
+def panel_verdict(info, model_text="", mode="auto"):
+    """One monitor, judged: what this app will treat it as, what Windows' data actually says, whether your own
+    answer overrode that, and whether to show it the brand's OLED care steps."""
+    detected, detected_why = detect_panel(info, model_text)
+    mode = mode if mode in ("oled", "lcd") else "auto"
+    kind = mode if mode != "auto" else detected
+    forced = mode != "auto" and detected != "unknown" and mode != detected
+    label = {"oled": "an OLED", "lcd": "an LCD"}
+    why = detected_why
+    if forced:  # your answer wins, but the app says what it could read
+        why = f"you said it is {label[mode]}, and this app follows you, although its data says {label[detected]}"
+    return {"kind": kind, "detected": detected, "detected_why": detected_why, "why": why, "mode": mode,
+            "forced": forced, "brand": info.get("brand", ""),
+            "wants_care": kind == "oled" or (kind == "unknown" and mode != "lcd")}
 
 
 def sensor_status(brand, model_text):
@@ -1904,34 +1993,44 @@ def pick_model_target(displays, target=""):
     return 0
 
 
-def build_display_report(displays, mode, model_override, settings, taskbar_autohide, screen_count, model_target=""):
-    """The text shown on the Display tab."""
+def build_display_report(displays, settings, taskbar_autohide, screen_count, model_override="",
+                         per_screen_note=False):
+    """The text shown on the Display tab: every screen judged on its own, then the care steps for the screens that
+    are OLED. Each screen is described by the model number typed for that screen, or by what Windows reported;
+    `model_override` is the box's text, used only when Windows reported nothing at all."""
+    models = clean_display_models(settings.get("display_models"))
     typed = model_override.strip()
-    if not displays and typed:  # Windows told us nothing, but you typed a model - work from that
+    blind = not displays  # Windows told us nothing, so whatever you typed is all we have
+    if blind and typed:
         displays = [{"brand_code": "", "brand": "", "name": "", "product_code": 0, "serial": 0, "year": 1990,
                      "number": None, "primary": True}]
     if not displays:
         return ("I couldn't read your monitor's details from Windows.\n\n"
                 "Type the model number printed on the back of the monitor into the box above and I'll work from "
-                "that, or choose OLED or LCD in 'My screen is'.")
-    target = pick_model_target(displays, model_target)
+                "that, or choose OLED or LCD for that screen in 'Its panel is'.")
     lines, panels = [], []
-    if typed:
-        lines += [f"Using the model number you typed: {typed} (for Display {displays[target].get('number') or target + 1})",
-                  ""]
+    if per_screen_note:
+        lines += ["Each screen is now worked out on its own, and each one has its own 'Its panel is' answer. An "
+                  "earlier version of this app asked once for all your screens, so if it now calls one of them "
+                  "wrong, choose that screen above and tell it.", ""]
+    if blind:
+        lines += [f"Windows hasn't reported any monitor, so this is worked out from the model number you typed: "
+                  f"{typed}", ""]
     for index, original in enumerate(displays):
         info = dict(original)
         number = info.get("number") or index + 1
-        is_typed = bool(typed) and index == target
-        model_text = typed if is_typed else info.get("name", "")
+        signature = display_signature(info)
+        own = models.get(signature) or (typed if blind else "")
+        is_typed = bool(own)
+        model_text = own or info.get("name", "")
         source = ""
         if is_typed:
-            brand = identify_brand(typed, info.get("brand", ""))
+            brand = identify_brand(own, info.get("brand", ""))
             if brand and brand != info.get("brand", ""):
                 source = " - brand worked out from the model number you typed"
             info["brand"] = brand
-        panel, why = classify_panel(info, model_text, mode)
-        panels.append((number, info, model_text, panel, is_typed))
+        verdict = panel_verdict(info, model_text, panel_mode(settings, info))
+        panels.append((number, info, model_text, verdict, is_typed))
         details = []
         if info.get("width_px"):
             details.append(f"{info['width_px']}x{info['height_px']}" + (f", up to {info['hz']} Hz" if info.get("hz") else ""))
@@ -1943,11 +2042,18 @@ def build_display_report(displays, mode, model_override, settings, taskbar_autoh
                      f"{display_title(info, model_text)}{source}")
         if details:
             lines.append("  " + ", ".join(details))
+        if info.get("hdr_min") is not None:
+            lines.append(f"  Its own HDR data: darkest {nits_text(info['hdr_min'])} nits, brightest "
+                         f"{nits_text(info.get('hdr_max'))} nits")
+        if is_typed and _norm(model_text) != _norm(info.get("name", "")):
+            lines.append(f"  Model number you typed for this screen: {model_text}")
         label = {"oled": "OLED - can suffer burn-in", "lcd": "LCD - doesn't suffer burn-in",
-                 "unknown": "probably LCD"}[panel]
-        lines.append(f"  Screen type: {label} ({why})")
+                 "unknown": "can't tell from its data - most screens are LCD"}[verdict["kind"]]
+        lines.append(f"  Screen type: {label} ({verdict['why']})")
         lines.append("")
-    kinds = {p[3] for p in panels}
+    kinds = {p[3]["kind"] for p in panels}
+    care = [p for p in panels if p[3]["wants_care"]]
+    quiet = [f"Display {p[0]}" for p in panels if not p[3]["wants_care"]]
     guide_shown = set()
     if "oled" in kinds:
         lines += ["BURN-IN: OLED screens can keep a faint ghost of things that stay on screen for hours, such as the "
@@ -1957,36 +2063,38 @@ def build_display_report(displays, mode, model_override, settings, taskbar_autoh
         lines += [f"  [{'on ' if done else 'off'}] {what}" for what, done in
                   recommended_items(settings, taskbar_autohide, screen_count)]
         lines += ["  Press 'Apply recommended settings' to switch the missing ones on.", ""]
-    elif "unknown" in kinds and not typed:
-        lines += ["These look like LCD screens: they aren't in my list of OLED models and their data doesn't say "
-                  "otherwise. LCD screens don't suffer burn-in. If one of them IS an OLED, choose 'OLED or QD-OLED' "
-                  "in 'My screen is' (or type its model number above) and I'll show the recommendations and the "
-                  "menu steps.", ""]
-    elif "unknown" in kinds:
-        lines += ["I can't confirm from the model number that this is an OLED monitor (most monitors are LCD, and LCD "
-                  "screens don't suffer burn-in). If it is OLED, choose 'OLED or QD-OLED' in 'My screen is' to see "
-                  "this app's recommended settings. The menu steps for the brand are below in case they help.", ""]
+    elif care:
+        lines += ["I can't tell from its own data whether this screen is an OLED, and you haven't told me either way "
+                  "(most screens are LCD, and LCD screens don't suffer burn-in). If it IS an OLED, choose it above and "
+                  "set 'Its panel is' to OLED: you'll get this app's recommended settings and the menu steps for that "
+                  "brand. The steps this app knows are below in the meantime.", ""]
     else:
-        lines += ["LCD screens don't suffer permanent burn-in, so you don't need the black screen for protection. "
-                  "Turning the display off after a while (While black tab) still saves power.", ""]
-    for number, info, model_text, panel, is_typed in panels:  # the monitor's own menu, per brand
+        lines += ["None of these screens looks like an OLED, so you don't need the black screen to protect against "
+                  "burn-in. Turning the display off after a while (While black tab) still saves power.", ""]
+    if quiet and care:
+        joined = quiet[-1] if len(quiet) == 1 else ", ".join(quiet[:-1]) + " and " + quiet[-1]
+        lines += [f"{joined}: no OLED care needed - this app reads "
+                  f"{'them as LCD screens' if len(quiet) > 1 else 'it as an LCD screen'}, and LCD screens don't burn "
+                  f"in. The menu steps below are for "
+                  f"{'the other screen' if len(care) == 1 else 'the other screens'} only.", ""]
+    for number, info, model_text, verdict, is_typed in panels:  # each brand's own menu steps, once per brand
         brand = info.get("brand", "")
-        if brand in guide_shown or panel == "lcd":
+        if brand in guide_shown or not verdict["wants_care"]:
             continue
-        if panel == "oled" or (panel == "unknown" and is_typed):
-            guide = osd_lines(brand, confirmed=(panel == "oled"))
-            if guide:
-                lines += guide
-                guide_shown.add(brand)
-            elif panel == "oled":
-                shown_name = brand or "this brand"
-                lines += [f"I don't have {shown_name}-specific menu steps for your monitor, so follow the general "
-                          "guide below and your manual.", ""]
-    if "oled" in kinds or (typed and "lcd" not in kinds):
+        guide = osd_lines(brand, confirmed=(verdict["kind"] == "oled"))
+        if guide:
+            lines += guide
+            guide_shown.add(brand)
+        else:
+            lines += [f"I don't have {brand or 'this brand'}-specific menu steps for your monitor, so follow the "
+                      "general guide below and your monitor's manual.", ""]
+    if care:
         lines += ["OLED CARE IN GENERAL"] + [f"  - {tip}" for tip in GENERIC_OLED_TIPS] + [""]
     lines.append("PRESENCE SENSOR")
     shown = False
-    for number, info, model_text, panel, is_typed in panels:
+    for number, info, model_text, verdict, is_typed in panels:
+        if not verdict["wants_care"]:  # a presence sensor is worth mentioning on a screen that needs burn-in care
+            continue
         status, entry = sensor_status(info.get("brand", ""), model_text)
         title = display_title(info, model_text)
         if status == "yes":
@@ -2318,6 +2426,7 @@ class App:
         self._displays = []            # monitors read from Windows (brand, model, ...)
         self._displays_loaded = False
         self._model_job = None         # the pending 'you stopped typing' update
+        self._showing_saved_model = False  # true while the box is filled from settings, not from your typing
         root.title("OLED Screensaver")
         root.resizable(True, True)
         root.protocol("WM_DELETE_WINDOW", self.hide_window)  # X = hide, Quit button = exit
@@ -2326,6 +2435,7 @@ class App:
             self._displays_loaded = True
         except Exception:
             log_error("detecting the monitors")
+        self.adopt_old_display_model()  # before the Display tab is built: it shows one screen's model number
         self.build_ui()
         self.apply_scale()
         self.refit()
@@ -2549,17 +2659,31 @@ class App:
                                       muted=True)
         self.black_hint.pack(anchor="w", pady=(4, 0))
 
-        card = self.card(display_tab, "My monitor", "Used for burn-in advice and to spot the built-in sensors.")
+        card = self.card(display_tab, "My monitor",
+                         "Choose a screen; this app works out what kind of panel it is and shows that maker's care "
+                         "steps for it.")
         row = self.row(card)
         row.pack(fill="x")
-        self.label(row, "My screen is:").pack(side="left")
-        self.panel_modes = [("auto", "Detect automatically"), ("oled", "OLED or QD-OLED"),
+        self.label(row, "This screen:").pack(side="left")
+        self._target_options = [("", "Main screen")]
+        self.target_var = tk.StringVar(value="Main screen")
+        self.target_combo = self.combo_for(row, self.target_var, [lbl for _, lbl in self._target_options],
+                                           self.on_target_screen)
+        self.target_combo.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.tip(self.target_combo, "The screen that the next three settings, and 'Look up my manual', are about.")
+        row = self.row(card)
+        row.pack(fill="x", pady=(8, 0))
+        self.label(row, "Its panel is:").pack(side="left")
+        self.panel_modes = [("auto", "Work it out from the monitor"), ("oled", "OLED or QD-OLED"),
                             ("lcd", "LCD (IPS, VA or TN)")]
-        self.panel_var = tk.StringVar(value=next(
-            (label for key, label in self.panel_modes if key == self.s["panel_type"]), self.panel_modes[0][1]))
+        self.panel_var = tk.StringVar(value=self.panel_modes[0][1])
         panel_combo = self.combo_for(row, self.panel_var, [label for _, label in self.panel_modes],
-                                     self.on_display_option)
+                                     self.on_panel_choice)
         panel_combo.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.tip(panel_combo, "This answer is only for the screen chosen above. Leave it on 'Work it out' unless this "
+                              "app gets that one screen wrong - a monitor's own data doesn't always name the panel.")
+        self.panel_note = self.label(card, "", muted=True)
+        self.panel_note.pack(anchor="w", pady=(6, 0))
         row = self.row(card)
         row.pack(fill="x", pady=(8, 0))
         self.label(row, "Model number:").pack(side="left")
@@ -2570,14 +2694,8 @@ class App:
         model_entry.bind("<Return>", lambda e: self.on_display_option())
         self.display_model_var.trace_add("write", self._model_typed)  # update while you type, no need to press Enter
         self.button(row, "Find instructions", self.on_display_option).pack(side="left")
-        row = self.row(card)
-        row.pack(fill="x", pady=(8, 0))
-        self.label(row, "That model is for:").pack(side="left")
-        self._target_options = [("", "Main screen")]
-        self.target_var = tk.StringVar(value="Main screen")
-        self.target_combo = self.combo_for(row, self.target_var, [lbl for _, lbl in self._target_options],
-                                           self.on_display_option)
-        self.target_combo.pack(side="left", fill="x", expand=True, padx=8)
+        self.tip(model_entry, "The model number printed on the back of the screen chosen above. It sharpens the "
+                              "advice: the app matches it against the OLED models it knows.")
 
         card = self.card(display_tab, "Advice for this monitor")
         holder = self.row(card)
@@ -3016,7 +3134,8 @@ class App:
                       schedule_minutes=self._int_from(self.sched_min, 1, 60, self.s["schedule_minutes"]),
                       black_all_screens=self.all_var.get(), update_url=self.update_url.get().strip(),
                       update_check_startup=self.update_startup.get(), watch_wallpaper=self.watch_var.get(),
-                      panel_type=self._panel_mode_key(), display_model=self.display_model_var.get().strip()[:60],
+                      display_model=self.display_model_var.get().strip()[:60],
+                      display_models=self.typed_models(),
                       display_model_target=self._target_key(), black_screen=self.black_screen_var.get())
         if not self.s["watch_wallpaper"]:
             self._wp_now = None  # fall back to Wallpaper Engine's settings file
@@ -3102,7 +3221,8 @@ class App:
             mons = ", ".join(monitor_label(m, display_number(m, i + 1), self.display_name_for(m))
                              for i, m in enumerate(list_monitors()))
             lines = [f"{APP_NAME} {APP_VERSION} - made by {APP_AUTHOR}", "", "Health check:"] + list(self._health) + [
-                "", f"Displays: {mons}", f"Wallpaper Engine folder: {self.we_dir}",
+                "", f"Displays: {mons}", f"Panels: {panel_summary(self._displays, self.s)}",
+                f"Wallpaper Engine folder: {self.we_dir}",
                 f"Windows build: {windows_build()}",
                 "Windows events this session: " + (", ".join(f"{name} {count}" for name, count
                                                               in sorted(self._events_seen.items()))
@@ -3700,9 +3820,7 @@ class App:
         self.update_url.set(s["update_url"])
         self.update_startup.set(s["update_check_startup"])
         self.watch_var.set(s["watch_wallpaper"])
-        self.panel_var.set(next((label for key, label in self.panel_modes if key == s["panel_type"]),
-                                self.panel_modes[0][1]))
-        self.display_model_var.set(s["display_model"])
+        # the 'its panel is' answer belongs to one screen, so refresh_display_choices() just below sets it
         self.black_screen_var.set(s["black_screen"])
         self.refresh_display_choices()
         self.on_change()  # saves, re-themes, applies the taskbar effects and the Start-with-Windows entry
@@ -3798,6 +3916,11 @@ class App:
         add("OK" if self._watching_events else "WARN",
             "Watches Windows locking, sleeping and screen changes" if self._watching_events else
             "Can't listen for Windows events - sleep, unlock and unplugged screens are only noticed by the timer")
+        if self._displays:
+            add("OK", "Panels: " + panel_summary(self._displays, self.s))
+        else:
+            add("WARN", "No monitor has reported its details to Windows, so this app can't tell what kind of panel you "
+                        "have - press Detect again in the Display tab, or type the model number there")
         try:
             probe = APP_DIR / ".write_test"
             probe.write_text("x")
@@ -3946,9 +4069,84 @@ class App:
                      self._target_options[0][1])
         self.target_var.set(label)
         self.target_combo.configure(values=[l for _, l in self._target_options])
+        self.sync_panel_choice()
+
+    def _target_display(self):
+        """The one monitor the 'My monitor' card is about, or None if Windows hasn't told us about any."""
+        if not self._displays:
+            return None
+        return self._displays[pick_model_target(self._displays, self._target_key())]
 
     def _panel_mode_key(self):
         return next((key for key, label in self.panel_modes if label == self.panel_var.get()), "auto")
+
+    def sync_panel_choice(self, reload_box=True):
+        """Show the chosen screen's own answers, and in plain words what the app read from it. `reload_box` is off
+        while you are typing: filling the box from settings mid-edit would throw away what you just typed."""
+        info = self._target_display()
+        key = panel_mode(self.s, info) if info else "auto"
+        self.panel_var.set(next((label for k, label in self.panel_modes if k == key), self.panel_modes[0][1]))
+        if reload_box:
+            self.set_model_box(self.typed_model_for(info))
+        if not info:
+            self.panel_note.configure(text="Windows hasn't told this app about any monitor yet - press Detect again.")
+            return
+        verdict = panel_verdict(info, self.display_model_var.get().strip() or info.get("name", ""), key)
+        words = {"oled": "an OLED", "lcd": "an LCD", "unknown": "nothing yet"}
+        text = (f"What this app reads in {display_title(info)}: {words[verdict['detected']]} - {verdict['detected_why']}.")
+        if verdict["forced"]:
+            text += f" You told it otherwise, so it uses {words[verdict['kind']]} for this screen."
+        self.panel_note.configure(text=text)
+
+    def typed_model_for(self, info):
+        """The model number you typed for one particular screen ('' if you never typed one). A number typed for
+        one monitor must never describe another, so each screen keeps its own."""
+        if not info:
+            return self.s.get("display_model", "")
+        return clean_display_models(self.s.get("display_models")).get(display_signature(info), "")
+
+    def typed_models(self):
+        """The whole per-screen list, with the box's current text put against the screen you're looking at."""
+        models = clean_display_models(self.s.get("display_models"))
+        info = self._target_display()
+        if info:  # nothing detected means there's no screen to attach it to; the box then works on its own
+            typed = self.display_model_var.get().strip()[:60]
+            models.pop(display_signature(info), None)
+            if typed:
+                models[display_signature(info)] = typed
+        return models
+
+    def set_model_box(self, text):
+        """Show a saved model number in the box. The 'you are typing' timer must not treat this as your typing,
+        and a number left half-typed for the screen you just left must not be saved against the new one."""
+        if self._model_job is not None:
+            self.root.after_cancel(self._model_job)
+            self._model_job = None
+        if self.display_model_var.get() == text:
+            return
+        self._showing_saved_model = True
+        try:
+            self.display_model_var.set(text)
+        finally:
+            self._showing_saved_model = False
+
+    def on_target_screen(self):
+        """A different screen was chosen: show that screen's own answers, and remember which one you're on."""
+        self.sync_panel_choice()
+        self.on_change()
+
+    def on_panel_choice(self):
+        """Keep this screen's 'its panel is' answer; every other screen keeps its own."""
+        info = self._target_display()
+        key = self._panel_mode_key()
+        overrides = clean_panel_overrides(self.s.get("panel_overrides"))
+        if info:  # nothing detected, so there is no screen to attach the answer to - just leave the list alone
+            overrides.pop(display_signature(info), None)
+            if key != "auto":
+                overrides[display_signature(info)] = key
+        self.s["panel_overrides"] = overrides
+        self.s["panel_split_note"] = True  # you've used the per-screen answers, so stop explaining them
+        self.on_display_option()
 
     def refresh_display_info(self):
         """Read the brand and model of the connected monitors from Windows and show the advice."""
@@ -3958,22 +4156,48 @@ class App:
             log_error("detecting the monitors")
             self._displays = []
         self._displays_loaded = True
+        self.adopt_old_display_model()
         self.refresh_display_choices()
         self.render_display_report()
 
+    def adopt_old_display_model(self):
+        """An older version kept one model number for every screen. Give it to the screen it was aimed at, so it
+        doesn't end up describing a different monitor the next time you pick one."""
+        if self.s.get("display_models_seeded") or not self._displays:
+            return
+        typed = str(self.s.get("display_model", "")).strip()[:60]
+        self.s["display_models_seeded"] = True
+        if not typed or clean_display_models(self.s.get("display_models")):
+            save_settings(self.s)
+            return
+        info = self._displays[pick_model_target(self._displays, self.s.get("display_model_target", ""))]
+        self.s["display_models"] = {display_signature(info): typed}
+        save_settings(self.s)
+
+    def _per_screen_note(self):
+        """True until the Display tab has explained, once, that each screen now answers for itself."""
+        return self.s.get("panel_type", "auto") != "auto" and not self.s.get("panel_split_note")
+
     def render_display_report(self):
+        """Fill the advice box: each screen judged on its own, then the care steps for the ones that need them."""
+        explain = self._per_screen_note()
         try:
-            text = build_display_report(self._displays, self._panel_mode_key(), self.display_model_var.get(),
-                                        self.s, bool(self.taskbar.get()), max(1, len(list_monitors())),
-                                        self.s["display_model_target"])
+            text = build_display_report(self._displays, self.s, bool(self.taskbar.get()),
+                                        max(1, len(list_monitors())), self.display_model_var.get(), explain)
         except Exception:
             log_error("describing the display")
             text = "Something went wrong while describing your display - see the log in the Details tab."
         self.display_text.delete("1.0", "end")
         self.display_text.insert("1.0", text)
+        if explain:
+            self.s["panel_split_note"] = True
+            save_settings(self.s)
 
     def _model_typed(self, *_):
-        """Called on every keystroke in the model box; updates the advice once you pause."""
+        """Called on every keystroke in the model box; updates the advice once you pause. Filling the box from
+        settings (when you pick another screen) is not typing, and must not re-save that number for it."""
+        if self._showing_saved_model:
+            return
         if self._model_job is not None:
             self.root.after_cancel(self._model_job)
         self._model_job = self.root.after(700, self._model_typed_done)
@@ -3983,6 +4207,8 @@ class App:
         self.on_display_option()
 
     def on_display_option(self):
+        # reload_box is off: this runs while you type, and filling the box from settings would wipe the keystrokes
+        self.sync_panel_choice(reload_box=False)
         self.on_change()
         self.render_display_report()
 
