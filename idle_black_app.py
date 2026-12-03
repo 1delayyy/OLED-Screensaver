@@ -15,7 +15,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tkinter as tk
@@ -35,7 +34,7 @@ except Exception:
     pystray = None
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -192,13 +191,26 @@ def clean_settings(data):
     return clean, skipped
 
 
-def startup_command():
-    """The command Windows runs at logon for this copy of the app."""
+def startup_command(exe=None):
+    """The command Windows runs at logon for this copy of the app, or for the copy at `exe` if one is given."""
+    if exe:
+        return f'"{exe}" --minimized'
     if FROZEN:
         return f'"{sys.executable}" --minimized'
     pyw = Path(sys.executable).with_name("pythonw.exe")
     pyw = pyw if pyw.exists() else Path(sys.executable)
     return f'"{pyw}" "{Path(__file__).resolve()}" --minimized'
+
+
+def _our_startup_commands():
+    """The logon commands that count as belonging to this app: this copy's, and the installed copy's as well.
+    Needed because the .py, the .exe you double-clicked and the installed .exe are three different paths, and each
+    must recognise the others' entry instead of calling it someone else's."""
+    commands = {startup_command().strip().lower()}
+    installed = INSTALL_DIR / f"{APP_NAME}.exe"
+    if installed.exists():
+        commands.add(startup_command(installed).strip().lower())
+    return commands
 
 
 LAST_STARTUP_ERROR = None  # the Windows error from the last attempt to register at logon, if it failed
@@ -214,24 +226,34 @@ def _startup_link_is_ours():
     return f"{APP_NAME.lower()}.exe" in inside or "idle_black_app.py" in inside
 
 
-def startup_is_on():
-    """True when a copy of this app is registered to start with Windows, by either supported means."""
-    if _startup_link_is_ours():
-        return True
+def remove_startup_leftovers():
+    """Clear away what older versions of this app used for autostart: a shortcut, then a script, in the Startup
+    folder. Neither is used any more, and a leftover would look to you (and to antivirus software) like this app
+    still starts that way."""
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
-            return bool(str(value).strip())
+        if _startup_link_is_ours():
+            STARTUP_LNK.unlink()
+            log("removed an old Startup folder shortcut - autostart is the registry entry now")
     except OSError:
-        return False
+        log_error("removing the old Startup folder shortcut")
+    try:
+        STARTUP_VBS.unlink(missing_ok=True)
+    except OSError:
+        pass  # antivirus software can make that file read-only; the registry entry is what starts the app
+
+
+def startup_is_on():
+    """True when this app is registered to start with Windows: one value in the user's Run key."""
+    return bool(_run_value().strip())
 
 
 def startup_how():
     """Which door logon comes in through, for the health check and the log."""
-    if startup_command() in _run_value():
+    value = _run_value().strip().lower()
+    if value and any(command in value for command in _our_startup_commands()):
         return "registry entry"
-    if _startup_link_is_ours():
-        return "Startup folder shortcut"
+    if value:
+        return f"another program's entry ({value[:60]})"
     return ""
 
 
@@ -243,7 +265,7 @@ def _run_value():
         return ""
 
 
-def set_startup(enabled):
+def set_startup(enabled, command=None):
     """Start with Windows is one value in the user's Run key, and nothing else is tried.
 
     A script in the Startup folder is removed as malware; spawning wscript to make a shortcut there can hang
@@ -251,32 +273,29 @@ def set_startup(enabled):
     around an antivirus block are what malware does. So when Windows refuses the value, the app says so."""
     global LAST_STARTUP_ERROR
     LAST_STARTUP_ERROR = None
+    remove_startup_leftovers()
     if enabled:
         try:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, startup_command())
+                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, command or startup_command())
             return
         except OSError as e:
             LAST_STARTUP_ERROR = e.winerror
             log(f"Windows refused the autostart entry (error {e.winerror}) - this is what antivirus software does")
             return
     # Running the .py while the .exe is installed (or the other way round) must not switch off the other
-    # copy's autostart: only remove an entry that points at this copy.
+    # copy's autostart: only remove an entry that points at one of us.
     current = _run_value()
     if current:
         try:
-            if current.strip().lower() == startup_command().strip().lower():
+            if current.strip().lower() in _our_startup_commands():
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
                                     winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
                     winreg.DeleteValue(key, RUN_VALUE)
             else:
-                log(f"left the autostart entry alone - it launches {current[:120]}, not this copy")
+                log(f"left the autostart entry alone - it launches {current[:120]}, not this app")
         except OSError:
             pass
-    try:  # older versions used a script in the Startup folder; remove one if it is still there
-        STARTUP_VBS.unlink(missing_ok=True)
-    except OSError:
-        pass  # Bitdefender can make that file read-only; the Run key is what matters
 
 
 def startup_note():
@@ -298,6 +317,117 @@ def idle_seconds():
     ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
     now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
     return ((now - info.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+# ---------- what Windows is doing to this session (lock, sleep, screens coming and going) ----------
+# The app used to find all of this out from its own timer, which meant up to ten seconds of a taskbar that Windows
+# had already painted solid again, and no way at all to know the screen was locked.
+WM_POWERBROADCAST, WM_DISPLAYCHANGE, WM_WTSSESSION_CHANGE = 0x0218, 0x007E, 0x02B1
+WTS_SESSION_LOCK, WTS_SESSION_UNLOCK = 0x0007, 0x0008
+PBT_APMSUSPEND, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC = 0x0004, 0x0006, 0x0007, 0x0012
+LRESULT = ctypes.c_ssize_t
+EVENT_WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+
+
+class EventWindowClass(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("style", wintypes.UINT), ("lpfnWndProc", EVENT_WNDPROC),
+                ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON), ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", wintypes.HICON)]
+
+
+def session_desktop():
+    """The name of the desktop Windows sends the keyboard and mouse to: 'Default' as usual, 'Winlogon' when the
+    workstation is locked. Empty when it cannot be read (a program started outside your own session)."""
+    user32.OpenInputDesktop.restype = wintypes.HDESK
+    desk = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+    if not desk:
+        return ""
+    try:
+        name = ctypes.create_unicode_buffer(64)
+        if not user32.GetUserObjectInformationW(desk, 1, name, ctypes.sizeof(name), None):  # 1 = UOI_NAME
+            return ""
+        return name.value
+    finally:
+        user32.CloseDesktop(desk)
+
+
+def session_locked():
+    """Is the workstation locked? Only a desktop Windows actually names for locking counts. A program started
+    outside your session sees a window station of its own with some other name, and that is not the same as your
+    screen being locked - guessing from 'anything but Default' would leave the app waiting for a unlock that
+    already happened."""
+    return session_desktop().lower().startswith("winlogon")
+
+
+def watch_windows_events(on_event):
+    """Call on_event(name) with 'lock', 'unlock', 'sleep', 'resume' or 'displays' when Windows does it.
+
+    Those notices are only ever sent to a window, so this makes a window: top-level (that is how power and display
+    changes reach you) but never shown, off screen, a tool window that cannot be activated - so it stays out of the
+    taskbar, out of Alt+Tab and out of your sight. It runs on its own thread with its own message loop, and hands
+    the news over through the callback, which is why the caller passes a queue."""
+
+    def loop():
+        user32_w = ctypes.WinDLL("user32", use_last_error=True)  # prototypes set below, so the shared handle is left
+        kernel32_w = ctypes.WinDLL("kernel32")                   # alone with the prototypes the rest of the app uses
+        user32_w.DefWindowProcW.restype = LRESULT
+        user32_w.DefWindowProcW.argtypes = [wintypes.HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        user32_w.RegisterClassExW.restype = wintypes.ATOM
+        user32_w.RegisterClassExW.argtypes = [wintypes.LPCVOID]
+        user32_w.CreateWindowExW.restype = wintypes.HWND
+        user32_w.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                             wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPCVOID]
+        user32_w.GetMessageW.restype = ctypes.c_int
+        user32_w.GetMessageW.argtypes = [wintypes.LPMSG, wintypes.HWND, ctypes.c_uint, ctypes.c_uint]
+
+        def handle(_hwnd, message, wparam, lparam):
+            try:
+                if message == WM_WTSSESSION_CHANGE:
+                    if wparam == WTS_SESSION_LOCK:
+                        on_event("lock")
+                    elif wparam == WTS_SESSION_UNLOCK:
+                        on_event("unlock")
+                elif message == WM_POWERBROADCAST:
+                    if wparam == PBT_APMSUSPEND:
+                        on_event("sleep")
+                    elif wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMRESUMECRITICAL):
+                        on_event("resume")
+                elif message == WM_DISPLAYCHANGE:
+                    on_event("displays")
+            except Exception:
+                log_error("a Windows event")
+            return user32_w.DefWindowProcW(_hwnd, message, wparam, lparam)
+
+        proc = EVENT_WNDPROC(handle)  # must stay referenced for as long as the window exists
+        instance = kernel32_w.GetModuleHandleW(None)
+        class_name = "OLEDScreensaverSessionWatch"
+        record = EventWindowClass(ctypes.sizeof(EventWindowClass), 0, proc, 0, 0, instance, None, None, None, None,
+                                  class_name, None)
+        if not user32_w.RegisterClassExW(ctypes.byref(record)):
+            log("can't watch for Windows events - Windows refused the window class")
+            return
+        # WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, 0x0 at -32000 and never shown: a listener, not a window
+        hwnd = user32_w.CreateWindowExW(0x00000080 | 0x08000000, class_name, "OLED Screensaver", 0x80000000,
+                                        -32000, -32000, 0, 0, None, None, instance, None)
+        if not hwnd:
+            log("can't watch for Windows events - Windows refused the listener window")
+            return
+        try:
+            wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+            wtsapi32.WTSRegisterSessionNotification.argtypes = [wintypes.HWND, wintypes.DWORD]
+            if not wtsapi32.WTSRegisterSessionNotification(hwnd, 0):  # 0 = this session only
+                log("can't watch for screen lock and unlock - only sleep and screen changes will be noticed")
+        except OSError:
+            log("can't watch for screen lock and unlock - only sleep and screen changes will be noticed")
+        message = wintypes.MSG()
+        while user32_w.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+            user32_w.TranslateMessage(ctypes.byref(message))
+            user32_w.DispatchMessageW(ctypes.byref(message))
+
+    threading.Thread(target=loop, name="windows-events", daemon=True).start()
 
 
 # ---------- Wallpaper Engine helpers ----------
@@ -1212,30 +1342,35 @@ def set_window_icon(root):
 
 
 INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs" / APP_NAME
+# Not a .lnk: this is a second name for the installed .exe (see start_menu_entry), and Windows decides what a file
+# in the Start menu is by its ending, so a link to a program has to be called .exe to be run as one.
 START_MENU_LINK = (Path(os.environ.get("APPDATA", str(Path.home()))) / "Microsoft" / "Windows" / "Start Menu"
-                   / "Programs" / f"{APP_NAME}.lnk")
+                   / "Programs" / f"{APP_NAME}.exe")
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OLEDScreensaverByDelay"
 
 
-def make_shortcut(link, target, icon=None, args=""):
-    """Create a Windows shortcut with a throw-away VBScript (no extra packages needed)."""
+def start_menu_entry(link, target):
+    """Give the installed program a Start Menu entry by linking to the .exe: a second NTFS name for the same file.
+
+    A real .lnk would carry launch arguments of its own, but making one means Windows' shortcut object, and calling
+    that object's 'set the target path' method from Python faults inside Windows' own control-flow guard on this
+    build (every other call to it works - only that one goes into a guard stub and dies). The other usual way, a
+    throw-away VBScript for wscript.exe to run, is what malware does and what antivirus software holds: it hung
+    this app for half a minute. A link needs no process, no helper and no extra package, and Windows shows the
+    .exe with its own icon. It cannot carry arguments, so clicking it opens the window - which is the point when
+    you click it yourself, and the 'start with Windows' entry uses --minimized through the registry instead."""
     link.parent.mkdir(parents=True, exist_ok=True)
-    lines = ['Set shell = CreateObject("WScript.Shell")',
-             f'Set shortcut = shell.CreateShortcut("{link}")',
-             f'shortcut.TargetPath = "{target}"',
-             f'shortcut.WorkingDirectory = "{Path(target).parent}"']
-    if args:
-        lines.append(f'shortcut.Arguments = "{args}"')
-    if icon:
-        lines.append(f'shortcut.IconLocation = "{icon}"')
-    lines += [f'shortcut.Description = "{APP_NAME}"', "shortcut.Save"]
-    script = Path(tempfile.gettempdir()) / "oled_make_shortcut.vbs"
-    script.write_text("\n".join(lines) + "\n", encoding="utf-16")  # Windows turns \n into \r\n by itself
+    for stale in (link, link.with_suffix(".lnk")):  # an older install left a .lnk pointing at the .exe that day
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass  # an old entry we cannot remove is still reported on by the health check
     try:
-        subprocess.run(["wscript.exe", str(script)], check=False, timeout=30, creationflags=0x08000000)
-    finally:
-        script.unlink(missing_ok=True)
-    return link.exists()
+        os.link(str(target), str(link))
+        return True
+    except OSError as e:
+        log(f"a Start Menu entry could not be made ({e}) - the program is installed all the same")
+        return False
 
 
 def close_running_copy(wait_seconds=10):
@@ -1258,18 +1393,26 @@ def close_running_copy(wait_seconds=10):
 
 
 def install_app():
-    """Copy this .exe into your programs folder, add a Start Menu shortcut and an 'Installed apps' entry.
+    """Copy this program into your programs folder, add a Start Menu shortcut and an 'Installed apps' entry.
     Returns (ok, message)."""
     if not FROZEN:
         return False, "Installing only works from the packaged .exe (build it with build_exe.bat)."
     import winreg
     target = INSTALL_DIR / f"{APP_NAME}.exe"
-    if not close_running_copy():  # a running copy would block replacing the file, and would hold the one-copy lock
+    if not close_running_copy():  # a running copy would block replacing the files, and would hold the one-copy lock
         return False, "Please close OLED Screensaver (Quit button) and run the installer again."
+    here = Path(sys.executable).resolve().parent
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
-    if Path(sys.executable).resolve() != target.resolve():
-        shutil.copy2(sys.executable, target)
-    make_shortcut(START_MENU_LINK, target)
+    if here != INSTALL_DIR.resolve():
+        if (here / "_internal").is_dir():
+            # A folder build: the .exe plus the files it reads next to itself. This is what the install should copy,
+            # and it is also the point of building it that way - the path in the autostart entry stays the same
+            # through every update, so antivirus software can allow one program instead of a new temp folder each
+            # time, and nothing unpacks itself to %TEMP% on every start, which is the behaviour that gets flagged.
+            shutil.copytree(here, INSTALL_DIR, dirs_exist_ok=True)
+        else:
+            shutil.copy2(sys.executable, target)  # an older single-file build: one file is the whole program
+    start_menu_entry(START_MENU_LINK, target)
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
         for name, value in (("DisplayName", APP_NAME), ("DisplayVersion", APP_VERSION), ("Publisher", APP_AUTHOR),
                             ("InstallLocation", str(INSTALL_DIR)), ("DisplayIcon", str(target)),
@@ -1277,6 +1420,8 @@ def install_app():
             winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
         winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+    if startup_is_on():  # you already start with Windows: move that entry from this copy to the installed one
+        set_startup(True, startup_command(target))
     return True, str(target)
 
 
@@ -2124,6 +2269,11 @@ class App:
         self.snooze_until = 0.0
         self.tray = None
         self.tray_queue = queue.Queue()
+        self.sys_events = queue.Queue()      # 'lock' / 'unlock' / 'sleep' / 'resume' / 'displays' from Windows
+        self._watching_events = False        # whether that listening window came up
+        self._events_seen = {}               # what happened since this copy started (shown in Details)
+        self._locked = False                 # is the workstation locked right now
+        self._last_lock_check = -1e9
         self._clear_applied = self.s["taskbar_clear"]   # True while the taskbar is being kept transparent
         self._last_clear = -1e9
         self._fade_applied = self.s["taskbar_fade"]   # True while the whole taskbar is faded
@@ -2188,6 +2338,7 @@ class App:
         self.restore()  # recover from a previous crash while black
         self.recover_ui()
         self.start_tray()
+        self.start_windows_watch()
         if start_minimized:
             self.hide_window()
         log(f"{APP_NAME} {APP_VERSION} started (Wallpaper Engine: {self.we_dir})")
@@ -2953,6 +3104,11 @@ class App:
             lines = [f"{APP_NAME} {APP_VERSION} - made by {APP_AUTHOR}", "", "Health check:"] + list(self._health) + [
                 "", f"Displays: {mons}", f"Wallpaper Engine folder: {self.we_dir}",
                 f"Windows build: {windows_build()}",
+                "Windows events this session: " + (", ".join(f"{name} {count}" for name, count
+                                                              in sorted(self._events_seen.items()))
+                                                   or "none yet") + ("" if self._watching_events
+                                                                     else " (watching unavailable)"),
+                f"Keyboard and mouse go to the desktop: {session_desktop() or '(not your session)'}",
                 f"Taskbar effect: {'clear' if self._clear_applied else 'fade' if self._fade_applied else 'off'} "
                 f"(last check: {self._clear_result})", "Taskbar windows:"] + describe_taskbar() + [""]
             header = len(lines)
@@ -3639,6 +3795,9 @@ class App:
                         "allow the program there, then untick and tick the box in the App tab")
         add("OK" if self.tray else "WARN", "Tray icon is active" if self.tray else
             "No tray icon (rebuild with build_exe.bat to include it)")
+        add("OK" if self._watching_events else "WARN",
+            "Watches Windows locking, sleeping and screen changes" if self._watching_events else
+            "Can't listen for Windows events - sleep, unlock and unplugged screens are only noticed by the timer")
         try:
             probe = APP_DIR / ".write_test"
             probe.write_text("x")
@@ -4231,6 +4390,63 @@ class App:
         except Exception:
             self.tray = None
 
+    def start_windows_watch(self):
+        """Start listening for Windows locking, sleeping and rearranging the screens, and take the current state of
+        the session as our starting point (this copy may have been started from a scheduled task while locked)."""
+        try:
+            self._locked = session_locked()
+            watch_windows_events(self.sys_events.put)
+            self._watching_events = True
+        except Exception:
+            self._watching_events = False
+            log_error("watching for Windows events")
+
+    def windows_event(self, name):
+        """React to what Windows just did, straight away instead of on the next round of the timer."""
+        self._events_seen[name] = self._events_seen.get(name, 0) + 1
+        if name == "lock":
+            self._locked = True
+            if self._fade_win is not None:
+                self.cancel_fade()  # the dimming overlay would sit on a desktop you cannot see
+            if self.is_black:
+                self.end_black()
+                log("screen locked while the screen was black - the wallpaper was put back first")
+        elif name in ("unlock", "resume"):
+            self.after_wake("Windows woke this PC" if name == "resume" else "You unlocked the screen")
+        elif name == "sleep":
+            log("Windows is going to sleep")
+        elif name == "displays":
+            self._look_min = None    # a bar on a new screen measures differently
+            self._tray_hwnd = None   # a bar that moved to another screen is a bar we never touched
+            try:
+                self.refresh_display_choices()
+                self.refresh_black_options()
+                self.refresh_display_info()
+            except Exception:
+                log_error("re-reading the screens after a screen change")
+            log(f"screens changed - {len(list_monitors())} display(s) connected now")
+
+    def after_wake(self, why):
+        """Windows has rebuilt the desktop under us (wake or unlock): put the taskbar look back and re-measure,
+        rather than letting the bar sit solid until the ten-second keep-alive happens to notice."""
+        self._locked = False
+        if self._fade_win is not None:
+            self.cancel_fade()
+        if self.is_black:
+            self.end_black()  # the desktop is being shown again, so whatever we put there should go back
+        self._look_min = None
+        self._last_accent = -1e9
+        try:
+            if self._clear_applied:
+                set_taskbar_clear(True, self.s["taskbar_opacity"])
+            if self._fade_applied:
+                set_taskbar_fade(True, self.s["taskbar_fade_level"])
+        except Exception:
+            pass
+        self._last_clear = time.monotonic()
+        if self._clear_applied or self._fade_applied:
+            log(f"{why} - the taskbar effect was re-applied and the see-through reading started again")
+
     def hide_window(self):
         if self.tray:
             self.root.withdraw()
@@ -4309,6 +4525,13 @@ class App:
                 remove_flag(SHOW_FLAG)
                 self.show_window()
             self.poll_background()
+            while not self.sys_events.empty():  # what Windows just did to this session
+                self.windows_event(self.sys_events.get_nowait())
+            if time.monotonic() - self._last_lock_check > 10:  # double-check, in case a notice was ever missed
+                self._last_lock_check = time.monotonic()
+                locked = session_locked()
+                if locked != self._locked:
+                    self.windows_event("lock" if locked else "unlock")
             while not self.tray_queue.empty():  # actions chosen from the tray icon menu
                 cmd = self.tray_queue.get_nowait()
                 if cmd == "open":
@@ -4360,6 +4583,8 @@ class App:
                         self.display_is_off = True
                     if idle < WAKE_THRESHOLD:
                         self.end_black()
+            elif self._locked:
+                self.set_status("Screen is locked - nothing to protect yet.")
             elif snoozed:
                 self.set_status(f"Snoozed - back in {int((self.snooze_until - now) / 60) + 1} min.")
             elif not allowed:
@@ -4413,8 +4638,11 @@ def run_installer_action(flag):
         if flag == "--install":
             done, info = install_app()
             if done:
-                messagebox.showinfo(APP_NAME, f"{APP_NAME} was installed.\n\nYou'll find it in your Start menu, and "
-                                              "in Settings > Apps if you ever want to remove it.")
+                start_menu = ("You'll find it in your Start menu, and in Settings > Apps if you ever want to "
+                              "remove it." if START_MENU_LINK.exists() else
+                              "It is listed in Settings > Apps if you ever want to remove it, but no Start menu "
+                              "entry could be made on this PC - the log in the app says why.")
+                messagebox.showinfo(APP_NAME, f"{APP_NAME} was installed.\n\n{info}\n\n{start_menu}")
                 subprocess.Popen([info])  # start the installed copy
             else:
                 messagebox.showerror(APP_NAME, info)

@@ -1,6 +1,83 @@
-# OLED-Screensaver
-An App which features OLED care protection right from your own desktop, to better protect your monitor from image retention.
+# OLED Screensaver
 
-Works mainly with Wallpaper engine, other wallpaper apps in the future will be supported. 
+Blacks out your screens when you walk away, so an OLED panel does not burn in the taskbar, the icons or a static
+game HUD - and makes the Windows 11 taskbar properly see-through instead of grey frosted glass.
 
-To install run Build_exe.Bat with both Py files in the same folder.
+It drives [Wallpaper Engine](https://www.wallpaperengine.io/) to do the blacking: the "screensaver" is a plain
+black wallpaper project, so whatever Wallpaper Engine was showing comes straight back when you touch the mouse or
+press a key. Nothing about Windows' own screensaver is touched.
+
+## What it does
+
+- **Black screen after you stop**, with a gradual fade option, a schedule, and a "pause while I'm busy" rule that
+  notices games, fullscreen video and calls (microphone or camera in use), plus any programs you list yourself.
+- **Puts everything back**: your wallpaper, your desktop icons, your taskbar, the windows you had open. A crash
+  while black is undone on the next start.
+- **Turns the display off** a few minutes after going black, so the panel gets proper rest.
+- **Keeps the taskbar transparent** through Windows updates, sleep and unlock: it measures how see-through the bar
+  actually is and re-applies the effect when Windows paints its own look back over it.
+- **Reports on your monitors**: panel type and burn-in advice from the makers' manuals, per-model care options,
+  and how many hours have been spent black versus on.
+- **Starts with Windows** (a value in your own Run key, no services or scheduled tasks), lives in the tray, and
+  has a health check that says which part of it is not working and why.
+
+## What you need
+
+- Windows 10 or 11, 64-bit. (Windows 11 is where the taskbar and title-bar work looks right.)
+- Wallpaper Engine installed and **running as the same user** as this app - if you run Wallpaper Engine as
+  administrator, a normal program cannot tell it what to do.
+- To build it yourself: Python 3.10 or newer from python.org, with "Add python.exe to PATH" ticked.
+
+## Run it without building
+
+Download the `…-windows-x64.zip` from the [releases page](../../releases), extract it somewhere permanent, and run
+`OLED Screensaver.exe`. Keep the `.exe` and the `_internal` folder together - that folder is the rest of the
+program. Nothing is installed system-wide, no administrator rights, no internet access.
+
+## Build it yourself
+
+```
+build_exe.bat
+```
+
+It installs the build tools on first run (PyInstaller, pystray, pillow), makes the icon, and ends with the program
+in `dist\OLED Screensaver\`. Then run `Install.bat`: that copies it to `%LocalAppData%\Programs\OLED Screensaver`,
+adds a Start menu entry and an entry in Settings → Apps, and starts it. Or just run the `.exe` from wherever the
+build put it and skip installing.
+
+## Where things live
+
+| | |
+| --- | --- |
+| Program | `%LocalAppData%\Programs\OLED Screensaver\` when installed, or wherever you put the folder |
+| Your settings, statistics, log | `%APPDATA%\OLED Screensaver\` - never in the program folder, so updates and reinstalls keep them |
+| The black wallpaper it creates | your Wallpaper Engine `projects\myprojects\Idle Black\` |
+
+Uninstall from Settings → Apps (or `Uninstall.bat`). It puts back anything it changed on your desktop, and asks
+separately whether to delete your settings.
+
+## If something is not working
+
+Open the **Details** tab and press **Run health check**: it lists what it found, starting with whatever is broken.
+
+- **"Wallpaper Engine didn't answer"** - it is probably running as administrator, or not running.
+- **The taskbar looks solid again** - the Appearance tab has a **Check if it works** button that measures the bar
+  with the effect off and on and tells you which layer is refusing; the app re-applies it on its own otherwise.
+- **"Windows refused the autostart entry"** - antivirus software blocks autostart entries for programs it does not
+  know, and this app deliberately does not try to sneak past that: allow the program in your antivirus software,
+  then untick and tick the box again. An install to `%LocalAppData%\Programs` gives you a stable path to allow.
+- **Nothing happens when idle** - check the schedule, the snooze timer, and that the pause-when-busy rules are not
+  matching something in the foreground.
+
+Before a release, run `python selftest.py`: it drives every tab, both themes and two text sizes from a throw-away
+copy of the program in your temp folder, so it cannot touch your settings or black your screen. Exit code 0 means
+it passed.
+
+## How it is put together
+
+One file, `idle_black_app.py` - the interface, Wallpaper Engine's command line, the Windows calls for the taskbar,
+the monitors and the session. `selftest.py` drives it for testing; `make_icon.py` draws the tray and window icon.
+The interface is built from a small colour table per theme and a handful of widgets (a slider, a checkbox, cards,
+scrolling pages), so a theme change recolours everything at once.
+
+Made by Delay.

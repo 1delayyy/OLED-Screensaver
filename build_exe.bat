@@ -27,11 +27,11 @@ echo Creating the icon...
 python make_icon.py
 if errorlevel 1 echo The icon could not be created. Building without one.
 
-echo Building "OLED Screensaver.exe"...
+echo Building the program (a folder: the .exe plus the files it needs)...
 if exist "oled.ico" (
-    python -m PyInstaller --noconsole --onefile --clean --hidden-import pystray._win32 --icon "oled.ico" --add-data "oled.ico;." --name "OLED Screensaver" --distpath "." --workpath "%TEMP%\oled_build" "idle_black_app.py"
+    python -m PyInstaller --noconsole --onedir --clean --hidden-import pystray._win32 --icon "oled.ico" --add-data "oled.ico;." --name "OLED Screensaver" --distpath "dist" --workpath "%TEMP%\oled_build" "idle_black_app.py"
 ) else (
-    python -m PyInstaller --noconsole --onefile --clean --hidden-import pystray._win32 --name "OLED Screensaver" --distpath "." --workpath "%TEMP%\oled_build" "idle_black_app.py"
+    python -m PyInstaller --noconsole --onedir --clean --hidden-import pystray._win32 --name "OLED Screensaver" --distpath "dist" --workpath "%TEMP%\oled_build" "idle_black_app.py"
 )
 if errorlevel 1 (
     echo Build failed. See the messages above.
@@ -42,6 +42,12 @@ if errorlevel 1 (
 rmdir /s /q "%TEMP%\oled_build" 2>nul
 del "OLED Screensaver.spec" 2>nul
 echo.
-echo Done! "OLED Screensaver.exe" is in this folder.
-echo Double-click Install.bat to install it with a Start menu entry and an easy uninstall, or just run the .exe.
+echo Done! The program is the folder "dist\OLED Screensaver" - keep the .exe and the "_internal" folder together.
+echo Double-click Install.bat to install it with a Start menu entry and an easy uninstall, or just run
+echo "dist\OLED Screensaver\OLED Screensaver.exe" from where it is.
+if exist "OLED Screensaver.exe" (
+    echo.
+    echo Note: an older one-file "OLED Screensaver.exe" is still in this folder. Nothing uses it now - delete it
+    echo once the new build is installed, so there is only one copy of the program on this PC.
+)
 pause

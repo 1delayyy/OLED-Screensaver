@@ -1,0 +1,15 @@
+# build output: build_exe.bat makes these, they do not belong in git
+dist/
+*.spec
+__pycache__/
+
+# a built .exe that ended up next to the sources
+OLED Screensaver.exe
+
+# written when the program is run straight from this folder instead of from its settings folder
+settings.json
+saved_wallpaper.json
+screen_time.json
+ui_state.json
+*.log
+*.flag
