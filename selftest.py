@@ -1,15 +1,15 @@
 """Check the interface and the background machinery still work, without touching your settings or your wallpaper.
 
-    python selftest.py          # every tab, both themes, two text sizes, pictures in your temp folder
+    python selftest.py          # every tab, every theme, two text sizes, pictures in your temp folder
     python selftest.py --quick  # the same checks, no pictures
 
 It runs from a throw-away copy of the program in your temp folder, so the settings file, statistics and log it
 writes are not the ones you use, and it starts with the screensaver switched off: nothing here can black your
-screen. Four doors are closed on purpose before the window is built - registering at logon, changing the taskbar,
-hiding your icons, switching Windows' own screensaver off - because those reach into Windows itself and a test has
-no business doing that. It does ask Wallpaper Engine read-only questions (that is the health check working), and it
-may create the black wallpaper project in your Wallpaper Engine folder, which the program does on a normal start
-anyway.
+screen. Every door into Windows is shut before the window is built - registering at logon, changing the taskbar
+(its look, and whether it hides), hiding your icons, switching Windows' own screensaver off - because those reach
+into Windows itself and a test has no business doing that. It does ask Wallpaper Engine read-only questions (that is
+the health check working), and it may create the black wallpaper project in your Wallpaper Engine folder, which the
+program does on a normal start anyway.
 
 Exit code is 0 when everything passed and 1 when something did not, so it can be run before a build.
 """
@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -37,6 +38,21 @@ def check(label, ok, detail=""):
     if not ok:
         FAILURES.append(label)
     return ok
+
+
+def contrast(one, two):
+    """The WCAG contrast ratio of two #rrggbb colours: 4.5 is where ordinary text is generally called readable,
+    3.0 where large text is. Measured rather than eyeballed, so a palette cannot quietly be unreadable."""
+    def luminance(colour):
+        number = int(colour.lstrip("#"), 16)
+        channels = []
+        for shift in (16, 8, 0):
+            value = ((number >> shift) & 0xFF) / 255.0
+            channels.append(value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    high, low = max(luminance(one), luminance(two)), min(luminance(one), luminance(two))
+    return (high + 0.05) / (low + 0.05)
 
 
 # ---------- taking a picture of our own window ----------
@@ -120,6 +136,7 @@ def prepare():
     module.set_taskbar_fade = lambda *a, **k: None
     module.set_desktop_icons = lambda *a, **k: None  # must not hide your desktop icons
     module.set_windows_screensaver = lambda *a, **k: None  # must not touch your Windows screensaver setting
+    module.set_taskbar_hidden = lambda *a, **k: None  # must not switch your taskbar's auto-hide for real
     settings = dict(module.DEFAULTS)
     settings.update({"enabled": False, "update_check_startup": False, "sleep_enabled": False, "ui_scale": 100})
     (WORK / "settings.json").write_text(json.dumps(settings), encoding="utf-8")  # load_settings keeps the copy
@@ -170,17 +187,190 @@ def main():
                 shoot(f"dark-{index + 1}-{name.lower().replace(' ', '-')}.png")
 
         print()
+        roles = {tuple(sorted(theme)) for theme in module.THEMES.values()}
+        check("every theme gives every colour the interface asks for", len(roles) == 1,
+              f"{len(module.THEMES)} themes, {len(roles.pop())} colours each" if len(roles) == 1 else
+              "the themes do not agree on their colour names")
+        check("every theme is named and says whether it is a dark one",
+              all(isinstance(theme.get("name"), str) and isinstance(theme.get("dark"), bool)
+                  for theme in module.THEMES.values()))
+        thin = [f"{key}/{role} on {face} {contrast(theme[role], theme[face]):.1f}"
+                for key, theme in module.THEMES.items() for face in ("bg", "card", "field")
+                for role in ("fg", "muted") if contrast(theme[role], theme[face]) < 4.5]
+        check("words are readable on the window, in a card and in a text box in every theme", not thin,
+              "; ".join(thin[:3]))
+        thin = [f"{key}/button {contrast(theme['accent_fg'], theme['accent']):.1f}"
+                for key, theme in module.THEMES.items() if contrast(theme["accent_fg"], theme["accent"]) < 4.5]
+        check("the words on an accent-coloured button are readable in every theme", not thin, "; ".join(thin[:3]))
+        thin = [f"{key}/accent {contrast(theme['accent'], theme['card']):.1f}"
+                for key, theme in module.THEMES.items() if contrast(theme["accent"], theme["card"]) < 3.0]
+        check("the colour for things you can act on stands out in every theme", not thin, "; ".join(thin[:3]))
+
         before = app.root.cget("bg")
-        app.dark.set(False)
-        app.on_change()
+        app.theme_var.set(app._theme_label("light"))
+        app.on_theme()
         root.update()
         after = app.root.cget("bg")
-        check("the light theme recolours the whole window", after != before, f"{before} -> {after}")
+        check("a theme picked from the list recolours the whole window", after != before, f"{before} -> {after}")
+        check("the theme you pick is the one saved, and the dark answer follows it",
+              app.s["theme"] == "light" and app.s["dark_mode"] is False, f"saved {app.s['theme']}")
         if not quick:
+            app.tabs.select(0)
+            app.on_tab_changed()
+            root.update()
             shoot("light-1-screensaver.png")
-        app.dark.set(True)
-        app.on_change()
+            app.tabs.select(TABS.index("Appearance"))  # the pick list, in every theme, so they can be compared
+            for key in module.THEME_ORDER:
+                app.theme_var.set(app._theme_label(key))
+                app.apply_theme()
+                root.update()
+                shoot(f"theme-{key}.png")
+            app.tabs.select(0)
+        app.theme_var.set(app._theme_label("dark"))
+        app.on_theme()
         root.update()
+
+        # 'Apply recommended settings' and 'Reset to defaults' both push settings back onto the window: the theme
+        # pick list is one of the widgets they have to fill in, so a name that is not in the list would show up here
+        app.s.update({"minutes": 4, "theme": "matcha"})
+        app.push_settings_to_ui()
+        root.update()
+        check("settings pushed back onto the window reach the theme list and the slider",
+              app.theme_var.get() == app._theme_label("matcha") and int(app.slider.get()) == 4,
+              f"{app.theme_var.get()}, {int(app.slider.get())} minutes")
+        app.s["theme"] = "dark"
+        app.push_settings_to_ui()
+        root.update()
+
+        # 1.7.0 replaced the Dark mode tick with a theme, so a settings file written before 1.7.0 has to arrive at
+        # the same answer, and say so in the log. Written to the temp folder, as everything else here is.
+        kept = (WORK / "settings.json").read_text(encoding="utf-8")
+        try:
+            for dark, wanted in ((True, "dark"), (False, "light")):
+                (WORK / "settings.json").write_text(json.dumps({"minutes": 4, "dark_mode": dark}), encoding="utf-8")
+                moved = module.load_settings()
+                check(f"an old settings file with the Dark mode tick at {dark} keeps that answer",
+                      moved["theme"] == wanted and moved["minutes"] == 4,
+                      f"became {moved['theme']}, {moved['minutes']} minutes")
+            (WORK / "settings.json").write_text(json.dumps({"theme": "matcha", "dark_mode": True}), encoding="utf-8")
+            check("a theme you have chosen is not overruled by the old dark_mode key",
+                  module.load_settings()["theme"] == "matcha")
+            check("the move across from the Dark mode tick is written in the log",
+                  "Dark mode tick" in (WORK / "oled_screensaver.log").read_text(encoding="utf-8"))
+        finally:
+            (WORK / "settings.json").write_text(kept, encoding="utf-8")
+
+        icons = {key: module.make_tray_image(module.tray_rgba(theme["accent"]),
+                                             bool(theme["dark"])).tobytes()
+                 for key, theme in module.THEMES.items()}  # tobytes, not the Pillow call that is on its way out
+        check("the tray icon is drawn in the theme's own accent", len(set(icons.values())) == len(icons),
+              f"{len(icons)} themes, {len(set(icons.values()))} different icons")
+        pill = {}
+        for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
+            app.theme_var.set(app._theme_label(key))
+            app.on_theme()
+            root.update()
+            pill[key] = str(app.state_chip.cget("fg"))
+        check("the state pill takes the new theme's colour", pill["sakura"] != pill["ai"],
+              f"blossom {pill['sakura']} against indigo {pill['ai']}")
+        app.theme_var.set(app._theme_label("dark"))
+        app.on_theme()
+        root.update()
+
+        print()
+        ink = module.THEMES["dark"]  # the four ways the tray icon can be drawn, drawn the way _tray_image draws them
+        states = {state: module.make_tray_image(module.tray_rgba(ink["bad"] if state == "problem" else ink["accent"]),
+                                                True, state).tobytes()
+                  for state in ("watch", "black", "paused", "problem")}
+        check("the tray icon shows what the app is doing", len(set(states.values())) == 4,
+              f"4 states, {len(set(states.values()))} different drawings")
+        app.refresh_tray(force=True)  # any fault in the redraw path shows up in the error count below
+        if not quick and app.tray:
+            for state in ("watch", "black", "paused", "problem"):  # all four, so they can be compared
+                role = "bad" if state == "problem" else "accent"
+                image = module.make_tray_image(module.tray_rgba(ink[role]), True, state)
+                image.resize((224, 224), module.Image.NEAREST).save(SHOTS / f"tray-{state}.png")
+        if app.tray:
+            texts = [str(item.text) for item in app.tray.menu]
+            missing = [word for word in ("Open", "Test now", "Snooze", "Quit", "Turn the screensaver on",
+                                         "Make the taskbar background clear", "Hide the taskbar (auto-hide)",
+                                         "Black out every screen") if word not in texts]
+            check("the tray menu offers the switches from the window", not missing, "no " + ", ".join(missing[:3]))
+            # pystray builds that menu on its own thread, and Tk only answers questions on the main one. Reading a
+            # widget in there throws, and it throws inside pystray, where it looks like a broken tray, not a bug.
+            # Testing the menu on the main thread would never find that, so this asks from another thread.
+            seen = []
+
+            def read_menu_off_thread():
+                try:
+                    for item in app.tray.menu:
+                        seen.append((str(item.text), bool(item.enabled)))
+                except Exception as exc:
+                    seen.append(f"raised {exc!r}")
+
+            worker = threading.Thread(target=read_menu_off_thread)
+            worker.start()
+            worker.join(10)
+            raised = [row for row in seen if isinstance(row, str)]
+            check("the tray menu's words can be read from the tray's own thread",
+                  not raised and len(seen) >= 8, "; ".join(raised) or f"{len(seen)} lines read off-thread")
+            # checked and enabled come back already worked out (pystray calls the callables we passed it when the
+            # menu is built), so read them as the answers they are
+            ticks = {str(i.text): bool(i.checked) for i in app.tray.menu}
+            check("the tray's ticks say what the app really has",
+                  ticks.get("Turn the screensaver on") == bool(app.s["enabled"]) and
+                  ticks.get("Black out every screen") == bool(app.s["black_all_screens"]),
+                  f"screensaver {ticks.get('Turn the screensaver on')}, all screens "
+                  f"{ticks.get('Black out every screen')}")
+            check("a state word is not something you can click",
+                  not any(bool(i.enabled) for i in app.tray.menu if str(i.text) == app._tray_hint()))
+            check("the top of the tray menu says what the app is doing",
+                  texts[0].startswith(str(app.state_chip.cget("text"))), texts[0])
+
+            def end_is_live():
+                sub = next(i for i in app._tray_menu() if str(i.text) == "Snooze")
+                return bool(next(i for i in sub.submenu if str(i.text) == "End snooze now").enabled)
+
+            waits = [str(i.text) for i in next(i for i in app._tray_menu() if str(i.text) == "Snooze").submenu]
+            check("the snooze menu has four waits and a way to end one",
+                  all(word in waits for word in ("15 minutes", "30 minutes", "1 hour", "2 hours",
+                                                 "End snooze now")), ", ".join(w for w in waits if w != "- - - -"))
+            before, was_snoozed = end_is_live(), app._snooze_left()
+            app.set_snooze(30)
+            during = end_is_live()
+            app.set_snooze(0)
+            check("ending a snooze is offered while one is running and not otherwise",
+                  before == was_snoozed and during and not end_is_live(), f"{before} -> {during} -> {end_is_live()}")
+            check("the tray's tooltip says the state in words",
+                  app._tray_hint().startswith(str(app.state_chip.cget("text"))), app._tray_hint())
+
+            # a tick in the tray has to change the same setting the window's control changes, through the same
+            # handler - so go through the handler, and check the saved setting moved, then put it back
+            switches = (("the screensaver", "enabled", "enabled"),
+                        ("the clear taskbar", "clear", "taskbar_clear"),
+                        ("blacking out every screen", "all", "black_all_screens"))
+            moved = []
+            for what, which, key in switches:
+                before = bool(app.s[key])
+                app.toggle_from_tray(which)
+                if bool(app.s[key]) != before:
+                    moved.append(what)
+                app.toggle_from_tray(which)  # back as it was, so nothing after this is surprised
+            check("a tick chosen in the tray changes the setting it names", len(moved) == len(switches),
+                  ", ".join(moved) if len(moved) == len(switches) else f"only {', '.join(moved) or 'nothing'}")
+            # the tray's thread is not allowed to touch any of this, so all it can do is leave a note for the loop
+            app.tray_queue.put("snooze:30")
+            app.tick()
+            check("a choice made in the tray menu is picked up by the main loop and acted on",
+                  app._snooze_left() >= 29, f"{app._snooze_left()} min left")
+            app.set_snooze(0)
+            asked = []
+            module.set_taskbar_hidden = lambda hidden: asked.append(bool(hidden))  # free to ask; nothing moves
+            was = bool(app.taskbar.get())
+            app.toggle_from_tray("taskbar")
+            check("auto-hide from the tray asks Windows, then says what Windows really has",
+                  asked == [not was] and bool(app.taskbar.get()) == was,
+                  f"asked for {'hiding' if not was else 'showing'}, Windows still says {app.taskbar.get()}")
 
         app.scale_slider.set(140)
         app.on_scale()

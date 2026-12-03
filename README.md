@@ -24,8 +24,14 @@ press a key. Nothing about Windows' own screensaver is touched.
   Only the OLED screens get the makers' care steps - panel cleaning, pixel shift, logo dimming - and a model number
   or "this one is an OLED" answer you type belongs to that one screen, not to all of them. Plus how many hours have
   been spent black versus on.
-- **Starts with Windows** (a value in your own Run key, no services or scheduled tasks), lives in the tray, and
-  has a health check that says which part of it is not working and why.
+- **Eight colour schemes** to pick from in the Appearance tab: the plain dark and light it started with (Sumi 墨 and
+  Paper 和紙) plus six dark ones named after Japanese colours - Sakura 桜, Matcha 抹茶, Ai 藍, Kintsugi 金継ぎ,
+  Momiji 紅葉 and Fuji 藤. Each carries the same set of colours, the tray icon takes the chosen theme's accent, and
+  the self-test measures that text stays readable in all eight rather than leaving it to be eyeballed.
+- **Starts with Windows** (a value in your own Run key, no services or scheduled tasks), and lives in the tray: its
+  icon shows whether the app is watching, black, paused or needs you, and its right-click menu holds the snooze
+  waits and the switches you would otherwise open the window for. It also has a health check that says which part of
+  it is not working and why.
 
 ## What you need
 
@@ -78,9 +84,10 @@ Open the **Details** tab and press **Run health check**: it lists what it found,
 - **Nothing happens when idle** - check the schedule, the snooze timer, and that the pause-when-busy rules are not
   matching something in the foreground.
 
-Before a release, run `python selftest.py`: it drives every tab, both themes and two text sizes from a throw-away
-copy of the program in your temp folder, so it cannot touch your settings or black your screen. Exit code 0 means
-it passed.
+Before a release, run `python selftest.py`: it drives every tab, every theme, the tray menu and two text sizes from a
+throw-away copy of the program in your temp folder, so it cannot touch your settings or black your screen. It also
+measures text contrast in all eight colour schemes rather than leaving that to be eyeballed. Exit code 0 means it
+passed.
 
 ## How it is put together
 

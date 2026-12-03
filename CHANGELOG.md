@@ -9,6 +9,69 @@ right, the split between those builds is not.
 
 ---
 
+## 1.7.0 — 3 December 2026
+
+### Added
+
+- **Six more colour schemes, named after Japanese colours, and one list to pick them from.** The window came in
+  dark or light; now the **Appearance tab has a `Theme` pick list**:
+  - **`Sakura 桜 (blossom)`** — blossom pink on a plum-tinted dark;
+  - **`Matcha 抹茶 (green tea)`** — the yellow-green of whisked tea, deliberately kept clear of the green that means
+    *this is fine*;
+  - **`Ai 藍 (indigo)`** — indigo, deeper and bluer than the plain dark theme's blue;
+  - **`Kintsugi 金継ぎ (gold)`** — gold leaf on near-black, over warm grey cards;
+  - **`Momiji 紅葉 (maple)`** — maple red-orange, where *bad* is pink rather than red and *warn* is gold rather than
+    orange, so the three stay tellable apart;
+  - **`Fuji 藤 (wisteria)`** — wisteria purple;
+  - and the two that were already here keep their places at the top: **`Sumi 墨 (ink)`** (the old dark) and
+    **`Paper 和紙 (light)`** (the old light).
+- **The tray icon now shows what the app is doing, in the theme's colour, and its menu is worth opening.**
+  - *What it looks like:* the same crescent moon, ringed and tinted with the chosen theme's accent, so the tray says
+    which theme is on without you opening the window (Paper 和紙 gets a pale disc, because a dark one disappears
+    against a pale taskbar). The drawing now also answers a second question: **watching** is a plain moon, **the
+    screen is black** is the whole disc filled with the moon cut out of it, **paused or off schedule** is the same
+    moon quietened towards the disc, and **something needs you** is drawn in the theme's *bad* colour.
+  - *What it says:* hovering it gives one sentence — the state, minutes of snooze left, hours black today — and that
+    sentence is also the first line of the right-click menu, where you cannot click it by mistake.
+  - *What you can click:* the four waits **15 minutes / 30 minutes / 1 hour / 2 hours** and **End snooze now**
+    (offered only while a snooze is actually running); `Test now` reads **`Revert now`** while the screen is black,
+    because that is what clicking it would do; and ticks for the four switches people actually flip — *Turn the
+    screensaver on*, *Make the taskbar background clear*, *Hide the taskbar (auto-hide)* and *Black out every
+    screen*. Each one goes through the same handler as the control in the window, and each is ticked from what
+    Windows and the app **really have now**, not what you last asked for: turn auto-hide off in Windows itself and
+    the tray's tick follows within a few seconds.
+  - `selftest.py` checks the drawings really are four different pictures, that the menu offers every switch, that
+    its ticks match the saved settings, that the snooze wait can be ended and then is not offered, that a choice
+    made in the menu reaches the main loop and is acted on, and that the auto-hide item asks Windows and then reports
+    what Windows answers rather than what was hoped for.
+- The status pill already took its colour from the theme; it is now asked for a new one the moment you pick a theme,
+  rather than waiting for the next line of status. The tray keeps step on its own: the icon, its sentence and the
+  menu's ticks are all re-read when any of them changes, and left alone otherwise, because Windows notices every new
+  icon you hand the tray.
+- All six new ones are dark on purpose: this app exists to rest an OLED panel, and a dark window is that idea one
+  step further in.
+- Every scheme is the same 13 colours (`bg`, `card`, `field`, `button`, `hover`, `stroke`, `trough`, `fg`, `muted`,
+  `accent`, `accent_fg`, `good`, `warn`, `bad`), so nothing can be styled in one scheme and come out missing in
+  another. `selftest.py` measures that instead of trusting it: that all schemes offer the same colour names, that
+  ordinary text, the words on an accent-coloured button and the accent colour itself each clear a real contrast
+  ratio in **all eight** schemes, that the eight tray icons really are eight different pictures, and that the state
+  pill changes colour when the theme does. It also saves a picture of the pick list in every scheme so they can be
+  compared side by side.
+- `selftest.py` also drives the path that *Apply recommended settings* and *Reset to defaults* use, which had never
+  been tested and fills in the theme list along with everything else.
+
+### Changed
+
+- **The `Dark mode` tick is gone — it is a `Theme` list now.** The first time 1.7.0 runs, your old answer is moved
+  across (ticked → Sumi, unticked → Paper) and the log says so. `dark_mode` is still written to your settings file,
+  as whatever the chosen scheme says it is, so anything reading that key still gets the truth.
+- **`Apply recommended settings` no longer touches your colours.** It used to switch dark mode on: every scheme but
+  Paper is dark already, so there was nothing to recommend, and snapping someone's chosen colours back to plain
+  grey while they are trying to look after their panel would be rude. The list of recommended things now reads
+  *This app is on a dark theme*.
+
+---
+
 ## 1.6.0 — 3 December 2026
 
 ### Added

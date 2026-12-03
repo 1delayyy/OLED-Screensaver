@@ -31,10 +31,10 @@ try:  # optional - only needed for the system tray icon
     import pystray
     from PIL import Image, ImageDraw
 except Exception:
-    pystray = None
+    pystray = Image = ImageDraw = None  # no tray icon, and make_tray_image knows not to try drawing one
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -58,7 +58,9 @@ STARTUP_LNK = (Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Me
                / f"{APP_NAME}.lnk")  # the second door, used when the registry entry is refused
 DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "display": "all", "restore_windows": False, "auto_pause": True,
-            "dark_mode": True, "hide_icons": True, "taskbar_while_black": False,
+            "dark_mode": True, "theme": "dark", "hide_icons": True, "taskbar_while_black": False,
+            # 'theme' is the choice from 1.7.0 on; 'dark_mode' is what the chosen theme says about itself, kept so
+            # that settings from an older version still mean something
             "sleep_enabled": False, "sleep_minutes": 10, "extra_programs": [],
             "taskbar_clear": False, "taskbar_opacity": 0, "ui_scale": 100, "window_size": None,
             "taskbar_fade": False, "taskbar_fade_level": 30,
@@ -145,9 +147,14 @@ def load_settings():
         if path is None:
             continue
         try:
-            return {**DEFAULTS, **json.loads(path.read_text(encoding="utf-8"))}
+            saved = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        settings = {**DEFAULTS, **saved}
+        if "theme" not in saved and "dark_mode" in saved:  # 1.7.0: the Dark mode tick became a choice of theme
+            settings["theme"] = "light" if saved["dark_mode"] is False else "dark"
+            log(f"the Dark mode tick became the {THEMES[settings['theme']]['name']} theme")
+        return settings
     return dict(DEFAULTS)
 
 
@@ -187,6 +194,8 @@ def clean_settings(data):
                 ok = False
             if ok and key in ("schedule_start", "schedule_end") and parse_hhmm(value) is None:
                 ok = False
+            if ok and key == "theme" and value not in THEMES:
+                ok = False  # a theme name that does not exist would leave the window with no colours
         elif isinstance(default, list):
             ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
         else:
@@ -989,15 +998,53 @@ def foreground_media():
 
 # ---------- themes ----------
 # 'bg' is the window, 'card' the panels settings sit in, 'stroke' their hairline border, 'accent' the one colour
-# used for things you can act on. Every colour the interface uses comes from here, so both themes stay coherent.
+# used for things you can act on. Every colour the interface uses comes from here, so a theme stays coherent and
+# picking another one recolours the whole window at once. Two keys are not colours: 'name' is what the Appearance
+# tab calls the theme, 'dark' says whether it is a dark window (Windows' title bar follows it, and a slider knob is
+# filled white on a dark window, with the accent colour on a light one).
+# The six Japanese ones are dark on purpose: this app exists to rest an OLED panel, and every one of them is the
+# same 13 colours as the other two, so nothing in the interface can come out unreadable in one theme only.
 THEMES = {
     "dark": {"bg": "#202020", "card": "#2b2b2b", "field": "#333333", "button": "#3a3a3a", "hover": "#464646",
              "stroke": "#3f3f3f", "trough": "#454545", "fg": "#f4f4f4", "muted": "#a6a6a6", "accent": "#4cc2ff",
-             "accent_fg": "#00263a", "good": "#6ecf8b", "warn": "#f2b25c", "bad": "#f4878f"},
+             "accent_fg": "#00263a", "good": "#6ecf8b", "warn": "#f2b25c", "bad": "#f4878f",
+             "name": "Sumi 墨 (ink)", "dark": True},
     "light": {"bg": "#f4f4f4", "card": "#ffffff", "field": "#fdfdfd", "button": "#eeeeee", "hover": "#e0e0e0",
               "stroke": "#dcdcdc", "trough": "#d0d0d0", "fg": "#1b1b1b", "muted": "#5f5f5f", "accent": "#0f6cbd",
-              "accent_fg": "#ffffff", "good": "#0e7a41", "warn": "#8a5a00", "bad": "#c42b1c"},
+              "accent_fg": "#ffffff", "good": "#0e7a41", "warn": "#8a5a00", "bad": "#c42b1c",
+              "name": "Paper 和紙 (light)", "dark": False},
+    # 桜: blossom pink on a plum-tinted dark
+    "sakura": {"bg": "#241d21", "card": "#2f262b", "field": "#3a2f35", "button": "#46383f", "hover": "#54434c",
+               "stroke": "#3f3339", "trough": "#4a3a42", "fg": "#f7edf0", "muted": "#b39fa6", "accent": "#f2a2b8",
+               "accent_fg": "#3a1120", "good": "#86d3a2", "warn": "#f0b96a", "bad": "#f5878f",
+               "name": "Sakura 桜 (blossom)", "dark": True},
+    # 抹茶: the yellow-green of whisked tea, so it stays clear of the green used for 'this is fine'
+    "matcha": {"bg": "#1c211c", "card": "#262d26", "field": "#2f372f", "button": "#3a443a", "hover": "#475347",
+               "stroke": "#354035", "trough": "#3d483d", "fg": "#eef4ec", "muted": "#9fb0a0", "accent": "#b8d071",
+               "accent_fg": "#232c08", "good": "#6ecf8b", "warn": "#efa04a", "bad": "#f4878f",
+               "name": "Matcha 抹茶 (green tea)", "dark": True},
+    # 藍: indigo, deeper and bluer than the plain dark theme's accent
+    "ai": {"bg": "#1a2030", "card": "#232b40", "field": "#2c3550", "button": "#36405e", "hover": "#424e70",
+           "stroke": "#303a52", "trough": "#394462", "fg": "#eaf0fb", "muted": "#9aa8c4", "accent": "#7aa2f7",
+           "accent_fg": "#0d1330", "good": "#6ecf8b", "warn": "#f2b25c", "bad": "#f4878f",
+           "name": "Ai 藍 (indigo)", "dark": True},
+    # 金継ぎ: gold leaf on near-black, the repair-line colour, on warm grey cards
+    "kintsugi": {"bg": "#1c1a17", "card": "#26231f", "field": "#2f2b26", "button": "#3a352f", "hover": "#47413a",
+                 "stroke": "#36312b", "trough": "#3d3830", "fg": "#f2ece0", "muted": "#a99f8f", "accent": "#d9b356",
+                 "accent_fg": "#241a00", "good": "#7fcf9a", "warn": "#e5874a", "bad": "#ef7b76",
+                 "name": "Kintsugi 金継ぎ (gold)", "dark": True},
+    # 紅葉: maple, so 'bad' is pink rather than red and 'warn' is gold rather than orange
+    "momiji": {"bg": "#231a18", "card": "#2e2321", "field": "#392b28", "button": "#453431", "hover": "#533f3b",
+               "stroke": "#3f302d", "trough": "#4a3834", "fg": "#f9ece8", "muted": "#bda39d", "accent": "#ef6a4a",
+               "accent_fg": "#2b0b03", "good": "#7ecf9a", "warn": "#f2c14e", "bad": "#ff9aa8",
+               "name": "Momiji 紅葉 (maple)", "dark": True},
+    # 藤: wisteria purple
+    "fuji": {"bg": "#201c28", "card": "#2a2534", "field": "#332d3f", "button": "#3e374d", "hover": "#4a425c",
+             "stroke": "#393346", "trough": "#423b52", "fg": "#f2edf9", "muted": "#a89dbe", "accent": "#b39ae0",
+             "accent_fg": "#1f1338", "good": "#74cf9b", "warn": "#f0b45c", "bad": "#f4878f",
+             "name": "Fuji 藤 (wisteria)", "dark": True},
 }
+THEME_ORDER = ("dark", "light", "sakura", "matcha", "ai", "kintsugi", "momiji", "fuji")  # the order in the pick list
 
 
 def lighten(hex_colour, amount):
@@ -1105,12 +1152,41 @@ def display_off():
     user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2)  # broadcast WM_SYSCOMMAND / SC_MONITORPOWER / off
 
 
-def make_tray_image():
+def tray_rgba(hex_colour):
+    """'#rrggbb' from a theme table, as the (red, green, blue, alpha) tuple Pillow draws with."""
+    number = int(hex_colour.lstrip("#"), 16)
+    return (number >> 16 & 0xFF, number >> 8 & 0xFF, number & 0xFF, 255)
+
+
+def mix_rgba(one, two, amount):
+    """Blend two RGBA tuples: 0 is all 'one', 1 is all 'two'. Used to quieten the tray icon rather than draw a
+    different shape for it, so the moon stays the moon."""
+    return tuple(round(a + (b - a) * amount) for a, b in zip(one, two))
+
+
+def make_tray_image(tint=(240, 240, 240, 255), dark=True, state="watch"):
+    """The tray icon: a crescent moon in a ring, in the theme's colour, shaped by what the app is doing.
+
+      'watch'   the moon filled in - waiting for you to stop touching the mouse
+      'black'   the disc filled and the moon cut out of it - the screen is black right now
+      'paused'  the same moon, quietened toward the disc - nothing will happen while this shows
+      'problem' drawn in the theme's 'bad' colour - something needs you
+
+    'tint' is normally the theme's accent, or its 'bad' colour for a problem. 'dark' is the theme's own answer,
+    because a dark disc disappears against a pale taskbar."""
+    disc = (20, 20, 20, 255) if dark else (250, 250, 250, 255)
+    if state == "paused":
+        tint = mix_rgba(tint, disc, 0.66)
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.ellipse((4, 4, 60, 60), fill=(20, 20, 20, 255), outline=(240, 240, 240, 255), width=4)
-    d.ellipse((22, 16, 54, 48), fill=(240, 240, 240, 255))   # a simple crescent moon
-    d.ellipse((30, 11, 62, 43), fill=(20, 20, 20, 255))
+    if state == "black":  # turned inside out, so it is unmistakable without reading a word
+        d.ellipse((4, 4, 60, 60), fill=tint, outline=tint, width=4)
+        d.ellipse((22, 16, 54, 48), fill=disc)
+        d.ellipse((30, 11, 62, 43), fill=tint)
+    else:
+        d.ellipse((4, 4, 60, 60), fill=disc, outline=tint, width=4)
+        d.ellipse((22, 16, 54, 48), fill=tint)
+        d.ellipse((30, 11, 62, 43), fill=disc)
     return img
 
 
@@ -1750,8 +1826,9 @@ GENERIC_OLED_TIPS = [
 
 # What this app can do for an OLED screen.
 RECOMMENDED_OLED = {"enabled": True, "minutes": 2, "hide_icons": True, "taskbar_while_black": True,
-                    "sleep_enabled": True, "sleep_minutes": 10, "auto_pause": True, "call_pause": True,
-                    "dark_mode": True}
+                    "sleep_enabled": True, "sleep_minutes": 10, "auto_pause": True, "call_pause": True}
+# The theme is deliberately not in here: every theme but Paper is dark already, so there is nothing to recommend,
+# and snapping someone's chosen colours back to plain grey while they are trying to look after their panel is rude.
 
 
 def parse_edid(data):
@@ -2064,7 +2141,7 @@ def recommended_items(settings, taskbar_autohide, screen_count):
              ("Always hide the taskbar (Appearance tab)", bool(taskbar_autohide)),
              ("Turn the display off after a while (While black tab)", bool(settings["sleep_enabled"])),
              ("Don't black out during games, videos and calls", bool(settings["auto_pause"] and settings["call_pause"])),
-             ("Dark mode in this app", bool(settings["dark_mode"]))]
+             ("This app is on a dark theme", bool(settings["dark_mode"]))]
     if screen_count > 1:
         items.append(("Black out all screens", bool(settings["black_all_screens"])))
     return items
@@ -2355,7 +2432,7 @@ class Slider(tk.Frame):
         canvas.create_line(left, middle, max(left, knob), middle, fill=theme["accent"], width=4, capstyle="round")
         radius = 8 if self._dragging else 7
         canvas.create_oval(knob - radius, middle - radius, knob + radius, middle + radius,
-                           fill="#ffffff" if theme is THEMES["dark"] else theme["accent"],
+                           fill="#ffffff" if theme.get("dark") else theme["accent"],
                            outline=theme["accent"], width=2)
 
     # -- interaction --
@@ -2580,7 +2657,7 @@ class App:
         self._fonts, self._font_bases = {}, {}
         self._toast = self._toast_job = self._save_toast = None
         self.scale = max(0.5, self.s["ui_scale"] / 100)
-        t = self.theme = THEMES["dark" if self.s["dark_mode"] else "light"]
+        t = self.theme = THEMES.get(self.s.get("theme"), THEMES["dark"])  # the pick list may not exist yet
         for name, family, size in (("TkDefaultFont", UI_FAMILY, 10), ("TkTextFont", UI_FAMILY, 10),
                                    ("TkMenuFont", UI_FAMILY, 10), ("TkHeadingFont", UI_FAMILY, 10),
                                    ("TkFixedFont", "Consolas", 10)):
@@ -2727,9 +2804,13 @@ class App:
         spin.bind("<Return>", lambda e: self.on_change())
 
         # ----- Appearance tab -----
-        card = self.card(look_tab, "This window")
-        self.dark = tk.BooleanVar(value=self.s["dark_mode"])
-        self.check(card, "Dark mode", self.dark, self.on_change).pack(anchor="w")
+        card = self.card(look_tab, "This window",
+                         "The colours of this window only. What goes on the screen itself when it rests is black "
+                         "in every theme.")
+        self.theme_options = [(key, THEMES[key]["name"]) for key in THEME_ORDER]
+        self.theme_var = tk.StringVar(value=self._theme_label(self.s["theme"]))
+        self.combo_for(card, self.theme_var, [label for _, label in self.theme_options],
+                       self.on_theme).pack(fill="x")
         self.scale_slider = self.slider_for(card, "Text size", 70, 200, self.s["ui_scale"], 10, "%", self.on_scale)
         self.scale_slider.pack(fill="x", pady=(10, 0))
 
@@ -3063,12 +3144,21 @@ class App:
     def tip(self, widget, text):
         self._tooltips.append(ToolTip(widget, text))
 
+    CHIP_COLOUR = {"run": "good", "black": "accent", "paused": "warn", "off": "muted", "error": "bad"}
+
     def set_chip(self, text, kind):
-        """The coloured pill in the header: the app's state at a glance, from across the room."""
-        colour = {"run": self.theme["good"], "black": self.theme["accent"], "paused": self.theme["warn"],
-                  "off": self.theme["muted"], "error": self.theme["bad"]}.get(kind, self.theme["muted"])
+        """The coloured pill in the header: the app's state at a glance, from across the room. Its colour is one of
+        the theme's, so a theme change shows up here as well (see refresh_chip). The words are kept as a plain
+        string too, because the tray's thread reads them and must not touch a Tk widget (see _tray_hint)."""
+        self._chip_kind = kind
+        self._chip_text = text
         self.set_text(self.state_chip, text)
-        self.state_chip.config(fg=colour)
+        self.state_chip.config(fg=self.theme[self.CHIP_COLOUR.get(kind, "muted")])
+
+    def refresh_chip(self):
+        """Say the pill's current state again in the current theme's colour. The widget walker skips this label's
+        colour on purpose, so after a theme change it has to be asked for itself."""
+        self.set_chip(getattr(self, "_chip_text", ""), getattr(self, "_chip_kind", "off"))
 
     # the pill says in one word what the status line says in a sentence: (start of status) -> (word, colour)
     CHIP_BY_STATUS = (("display is off", ("Display off", "black")), ("screen is black", ("Screen black", "black")),
@@ -3091,12 +3181,26 @@ class App:
         elif not head:
             self.set_chip("Starting...", "off")
 
+    def _theme_label(self, key):
+        """What the pick list calls a theme, or the plain dark one if the name is not known to this version."""
+        return THEMES[key]["name"] if key in THEMES else THEMES["dark"]["name"]
+
+    def _theme_key(self):
+        """Which theme the Appearance tab's list is pointing at, or the one in the settings before that list exists."""
+        if not hasattr(self, "theme_var"):
+            return self.s["theme"] if self.s.get("theme") in THEMES else "dark"
+        return next((key for key, label in self.theme_options if label == self.theme_var.get()), "dark")
+
+    def on_theme(self):
+        """A theme is picked: recolour the window straight away so it is seen, then save it like any other setting."""
+        self.apply_theme()
+        self.on_change()
+
     def apply_theme(self):
         """Recolour the whole window from the current theme. ttk widgets are handled by the style table below;
         plain Tk widgets are walked, and each one carries a small role name (_bd_role) saying which of the
         theme's colours belongs to it, so no individual widget is named here."""
-        dark = bool(self.dark.get())
-        t = self.theme = THEMES["dark" if dark else "light"]
+        t = self.theme = THEMES[self._theme_key()]
         self.root.bd_theme = t  # tooltips read their colours from here when they appear
         self.root.configure(bg=t["bg"])
         self._style(t)
@@ -3107,7 +3211,9 @@ class App:
                          ("*TCombobox*Listbox.selectBackground", t["accent"]),
                          ("*TCombobox*Listbox.selectForeground", t["accent_fg"])):
             self.root.option_add(opt, val)  # the drop-down list of a combobox is a plain Tk listbox
-        set_titlebar_dark(self.root, dark)
+        set_titlebar_dark(self.root, t["dark"])
+        self.refresh_tray()  # the theme carries on out to the tray icon, not just inside this window
+        self.refresh_chip()
 
     def _style(self, t):
         """Every ttk colour and size, in one place."""
@@ -3240,10 +3346,12 @@ class App:
         device = next((d for d, lbl in self.display_options if lbl == self.display_var.get()), "all")
         sched_start = self._time_from(self.sched_start, self.s["schedule_start"])
         sched_end = self._time_from(self.sched_end, self.s["schedule_end"])
+        theme = self._theme_key()
         self.s.update(minutes=int(self.slider.get()), enabled=self.enabled.get(),
                       we_dir=self.path_var.get().strip(), startup=self.startup.get(),
                       display=device, restore_windows=self.restore_win.get(),
-                      auto_pause=self.auto_pause.get(), dark_mode=self.dark.get(),
+                      auto_pause=self.auto_pause.get(), theme=theme,
+                      dark_mode=bool(THEMES[theme]["dark"]),  # kept for settings files written by older versions
                       hide_icons=self.icons_var.get(), taskbar_while_black=self.tbblack_var.get(),
                       sleep_enabled=self.sleep_on.get(), sleep_minutes=self._sleep_minutes(),
                       taskbar_clear=self.clear_var.get(), taskbar_opacity=int(self.tint.get()),
@@ -3934,7 +4042,7 @@ class App:
         self.sleep_on.set(s["sleep_enabled"])
         self.sleep_min.set(s["sleep_minutes"])
         self.startup.set(s["startup"])
-        self.dark.set(s["dark_mode"])
+        self.theme_var.set(self._theme_label(s["theme"]))
         self.scale_slider.set(s["ui_scale"])
         self.clear_var.set(s["taskbar_clear"])
         self.tint.set(s["taskbar_opacity"])
@@ -4074,6 +4182,7 @@ class App:
         if time.monotonic() - self._last_startup_check > 20:  # a registry read, so not every second
             self._last_startup_check = time.monotonic()
             self.refresh_startup_note()
+        self.refresh_tray()  # cheap: it does nothing unless the state, the theme or a tick has actually moved
         self.update_warning()
 
     def refresh_startup_note(self):
@@ -4402,7 +4511,7 @@ class App:
         if not messagebox.askyesno(APP_NAME, "Apply the recommended settings for an OLED screen?\n\n"
                                              "This turns on: the black screen after 2 minutes, hiding desktop icons "
                                              "and the taskbar while black, turning the display off after 10 minutes, "
-                                             "pausing during games and calls, and dark mode. It also turns on "
+                                             "pausing during games and calls. It also turns on "
                                              "Windows' 'Automatically hide the taskbar'."):
             return
         self.s.update(changes)
@@ -4764,28 +4873,135 @@ class App:
         self.display_is_off = False
         self.save_ui_state()
 
+    def set_snooze(self, minutes):
+        """Hold the black screen off for a while, or stop holding it (0). The window's button and the tray's menu
+        both come through here, so 'snoozed' means exactly one thing however it was asked for."""
+        self.snooze_until = time.monotonic() + minutes * 60 if minutes else 0.0
+        if minutes and self.is_black:
+            self.end_black()  # you have just asked for no black screen; do not leave one up
+        log(f"snooze {'for ' + str(minutes) + ' min' if minutes else 'ended'}")
+
+    def _snooze_left(self):
+        """Whole minutes of snooze left (rounded up), or 0 when there is none."""
+        left = self.snooze_until - time.monotonic()
+        return int(left / 60) + 1 if left > 0 else 0
+
     def toggle_snooze(self):
-        if self.snooze_until > time.monotonic():
-            self.snooze_until = 0.0
-        else:
-            self.snooze_until = time.monotonic() + 3600
-            if self.is_black:
-                self.end_black()
+        """The window's button: an hour off, or back to normal if it is already off."""
+        self.set_snooze(0 if self._snooze_left() else 60)
 
     def start_tray(self):
         if pystray is None:
             return
         try:
-            put = self.tray_queue.put  # the tray runs in its own thread, so hand actions over via a queue
-            menu = pystray.Menu(
-                pystray.MenuItem("Open", lambda: put("open"), default=True),
-                pystray.MenuItem("Snooze 1 hour / Resume", lambda: put("snooze")),
-                pystray.MenuItem("Test now", lambda: put("test")),
-                pystray.MenuItem("Quit", lambda: put("quit")))
-            self.tray = pystray.Icon("oled_screensaver", make_tray_image(), "OLED Screensaver", menu)
+            self.tray = pystray.Icon("oled_screensaver", self._tray_image(), self._tray_hint(), self._tray_menu())
             self.tray.run_detached()
         except Exception:
             self.tray = None
+
+    # the pill's kind already sums up what the app is doing, so the tray reads its state from there rather than
+    # working it out a second way that could disagree: kind -> (how to draw the icon, which colour role to use)
+    TRAY_BY_KIND = {"run": ("watch", "accent"), "black": ("black", "accent"), "paused": ("paused", "accent"),
+                    "off": ("paused", "accent"), "error": ("problem", "bad")}
+
+    def _tray_state(self):
+        """Which of the four things the tray icon can be showing, from the same reading that colours the pill."""
+        return self.TRAY_BY_KIND.get(getattr(self, "_chip_kind", "off"), ("watch", "accent"))[0]
+
+    def _tray_image(self):
+        """The tray icon in the current theme and the current state."""
+        if Image is None:  # no Pillow: no tray icon at all, and nothing to draw
+            return None
+        state, role = self.TRAY_BY_KIND.get(getattr(self, "_chip_kind", "off"), ("watch", "accent"))
+        return make_tray_image(tray_rgba(self.theme[role]), bool(self.theme["dark"]), state)
+
+    def _tray_hint(self):
+        """The one sentence the tray shows - as its tooltip and as the top line of its menu. Deliberately coarse (a
+        word for the state, minutes of snooze, hours black today) instead of the live status line, because the icon
+        is rebuilt whenever this changes and the status line changes every second.
+
+        pystray builds its menu on its own thread, and Tk only answers on the main one, so this reads the plain
+        strings the app keeps alongside the widgets - never a widget itself."""
+        words = getattr(self, "_chip_text", "") or APP_NAME
+        left = self._snooze_left()
+        if left:
+            words += f" - snoozed, about {left} min left"
+        black = self.stats["days"].get(time.strftime("%Y-%m-%d"), {}).get("black", 0)
+        if black:
+            # counted in tens of minutes on purpose: the tray is rebuilt whenever this sentence changes, and
+            # quoting the running total to the second would mean a new tray icon every second
+            words += f" - {format_duration(black // 600 * 600)} black today"
+        return words
+
+    def _tray_menu(self):
+        """The tray's right-click menu. Its words and ticks are callables, so a rebuild reads them afresh (see
+        refresh_tray) and the menu says what the app really is doing, not what it was doing when the tray started."""
+        put = self.tray_queue.put  # the tray runs in its own thread, so hand actions over via a queue
+        snooze = pystray.Menu(
+            pystray.MenuItem("15 minutes", lambda: put("snooze:15")),
+            pystray.MenuItem("30 minutes", lambda: put("snooze:30")),
+            pystray.MenuItem("1 hour", lambda: put("snooze:60")),
+            pystray.MenuItem("2 hours", lambda: put("snooze:120")),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("End snooze now", lambda: put("snooze:0"),
+                             enabled=lambda _icon: self._snooze_left() > 0))
+        return pystray.Menu(
+            pystray.MenuItem(lambda _icon: self._tray_hint(), None, enabled=False),  # the state, in words
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Open", lambda: put("open"), default=True),
+            pystray.MenuItem(lambda _icon: "Revert now" if self.is_black else "Test now", lambda: put("test")),
+            pystray.MenuItem("Snooze", snooze),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Turn the screensaver on", lambda: put("toggle:enabled"),
+                             checked=lambda _icon: bool(self.s["enabled"])),
+            pystray.MenuItem("Make the taskbar background clear", lambda: put("toggle:clear"),
+                             checked=lambda _icon: bool(self.s["taskbar_clear"])),
+            pystray.MenuItem("Hide the taskbar (auto-hide)", lambda: put("toggle:taskbar"),
+                             checked=lambda _icon: taskbar_hidden()),  # what Windows has, not what we last asked
+            pystray.MenuItem("Black out every screen", lambda: put("toggle:all"),
+                             checked=lambda _icon: bool(self.s["black_all_screens"])),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", lambda: put("quit")))
+
+    def refresh_tray(self, force=False):
+        """Keep the tray in step with the app: the icon's shape and colour, its tooltip, and the menu's words and
+        ticks. Only rebuilt when one of those actually changed - Windows notices every new icon you hand the tray,
+        so this is not something to do once a second."""
+        if not self.tray:
+            return
+        hint = self._tray_hint()
+        # self.taskbar, not a fresh taskbar_hidden(): this runs every second and that call is a shell round trip.
+        # The same tick re-reads Windows every three seconds and puts the answer in self.taskbar, so a change
+        # Windows makes on its own still turns up here, three seconds late at worst.
+        signature = (self._tray_state(), self.theme["accent"], bool(self.theme["dark"]), hint,
+                     bool(self.s["enabled"]), bool(self.s["taskbar_clear"]), self.taskbar.get(),
+                     bool(self.s["black_all_screens"]), bool(self.is_black))
+        if not force and signature == getattr(self, "_tray_seen", None):
+            return
+        self._tray_seen = signature
+        try:
+            self.tray.icon = self._tray_image()   # pystray redraws on assignment
+            self.tray.title = hint[:127]          # Windows keeps at most 127 characters of tooltip
+            self.tray.update_menu()               # and re-reads the callables above
+        except Exception:
+            log_error("redrawing the tray")
+
+    def toggle_from_tray(self, which):
+        """A tick chosen in the tray menu: change the same setting the window's own control changes, through the
+        same handler, so there is no second copy of the rules for what any of them does."""
+        if which == "enabled":
+            self.enabled.set(not self.enabled.get())
+            self.on_change()
+        elif which == "all":
+            self.all_var.set(not self.all_var.get())
+            self.on_change()
+        elif which == "clear":
+            self.clear_var.set(not self.clear_var.get())
+            self.on_clear_toggle()
+        elif which == "taskbar":
+            self.taskbar.set(not taskbar_hidden())  # on_taskbar re-reads Windows and corrects the tick either way
+            self.on_taskbar()
+        self.refresh_tray(force=True)
 
     def start_windows_watch(self):
         """Start listening for Windows locking, sleeping and rearranging the screens, and take the current state of
@@ -4871,7 +5087,7 @@ class App:
         txt.pack(fill="both", expand=True, padx=14)
         txt.insert("1.0", "\n".join(self.s["extra_programs"]))
         txt.focus_set()
-        set_titlebar_dark(win, self.dark.get())
+        set_titlebar_dark(win, self.theme["dark"])
 
         def save():
             self.s["extra_programs"] = [line.strip().lower() for line in txt.get("1.0", "end").splitlines()
@@ -4935,6 +5151,10 @@ class App:
                     self.show_window()
                 elif cmd == "snooze":
                     self.toggle_snooze()
+                elif cmd.startswith("snooze:"):
+                    self.set_snooze(int(cmd.split(":", 1)[1]))  # "snooze:30" from the tray's submenu
+                elif cmd.startswith("toggle:"):
+                    self.toggle_from_tray(cmd.split(":", 1)[1])
                 elif cmd == "test":
                     self.test_now()
                 elif cmd == "quit":
