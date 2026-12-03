@@ -28,10 +28,11 @@ python make_icon.py
 if errorlevel 1 echo The icon could not be created. Building without one.
 
 echo Building the program (a folder: the .exe plus the files it needs)...
+rem -y replaces the build that is already there: dist\OLED Screensaver is output, so a second run would otherwise stop
 if exist "oled.ico" (
-    python -m PyInstaller --noconsole --onedir --clean --hidden-import pystray._win32 --icon "oled.ico" --add-data "oled.ico;." --name "OLED Screensaver" --distpath "dist" --workpath "%TEMP%\oled_build" "idle_black_app.py"
+    python -m PyInstaller --noconsole --onedir --clean -y --hidden-import pystray._win32 --icon "oled.ico" --add-data "oled.ico;." --name "OLED Screensaver" --distpath "dist" --workpath "%TEMP%\oled_build" "idle_black_app.py"
 ) else (
-    python -m PyInstaller --noconsole --onedir --clean --hidden-import pystray._win32 --name "OLED Screensaver" --distpath "dist" --workpath "%TEMP%\oled_build" "idle_black_app.py"
+    python -m PyInstaller --noconsole --onedir --clean -y --hidden-import pystray._win32 --name "OLED Screensaver" --distpath "dist" --workpath "%TEMP%\oled_build" "idle_black_app.py"
 )
 if errorlevel 1 (
     echo Build failed. See the messages above.

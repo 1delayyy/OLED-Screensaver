@@ -33,6 +33,12 @@ right, the split between those builds is not.
 - `selftest.py` closes a fourth door — it must not change your Windows screensaver setting — and checks that the
   health check and the new card both say something true about it.
 
+### Fixed
+
+- **`build_exe.bat` could not build twice in a row.** PyInstaller will not write into a `dist\OLED Screensaver`
+  that already holds a build: it stopped with *"The output directory is not empty… use the -y option"*, so only the
+  very first build on a machine ever worked. The script now replaces what is there, which is what building means.
+
 ---
 
 ## 1.5.0 — 3 December 2026
