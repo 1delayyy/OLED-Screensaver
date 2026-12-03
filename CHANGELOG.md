@@ -1,0 +1,180 @@
+# Change log
+
+The numbers here are the ones the app reports — top-left of the window, and in Settings → Apps once installed.
+Dates are when each version first ran.
+
+What changed inside 1.1.0 to 1.2.2 was never written down, so those five builds are described together as one
+stretch. That section was written by comparing 1.0.0's source with 1.2.3's function by function: the features are
+right, the split between those builds is not.
+
+---
+
+## 1.4.0 — 3 December 2026
+
+### Added
+
+- **The app now hears what Windows is doing to your session.** A window that is never shown — off screen, a tool
+  window, nothing to click, because Windows only sends these notices to a window — listens for **screen locked,
+  screen unlocked, going to sleep, waking up, and screens being added or removed**, and reacts straight away
+  instead of on the next round of the timer:
+  - *wake or unlock*: the black screen and the fade overlay are stopped (the desktop is coming back anyway), the
+    taskbar look is re-applied immediately, and the see-through reference is re-measured, since the picture behind
+    the bar is a different one after a sleep;
+  - *lock*: anything the app put on your screen is put back — a black screen behind a lock screen does nothing —
+    and while locked it says *Screen is locked — nothing to protect yet* instead of firing;
+  - *a screen coming or going*: monitor lists, the which-screens-go-black choices and the panel report are re-read,
+    and the taskbar is treated as untouched, because a bar that moved to a new screen is one the effect was never
+    put on.
+  The state is cross-checked against the desktop your keyboard and mouse actually go to, so a missed notice cannot
+  leave the app waiting for an unlock that already happened. Only a desktop Windows itself names `Winlogon` counts
+  as locked.
+- Details now shows **`Windows events this session: displays 1, lock 1, resume 1, unlock 2`**, the desktop the
+  input is going to, and a health check line — *Watches Windows locking, sleeping and screen changes* — which says
+  so if the listening window could not be made.
+- **`selftest.py`**, for anyone who builds the app: it drives every tab, both themes and two text sizes from a
+  throw-away copy of the program in your temp folder, checks that no tab builds itself empty, that the themes
+  recolour everything, that the text-size setting grows the window, and that all five Windows notices are handled.
+  It closes the doors into Windows (autostart, taskbar, desktop icons) before it starts, so it cannot touch your
+  desktop. Exit code 0 means it passed. `python selftest.py`, or `--quick` to skip the pictures.
+
+### Changed
+
+- **The program is built and installed as a folder, like other programs.** `build_exe.bat` produces
+  `dist\OLED Screensaver\` — the .exe plus the `_internal` folder it reads — and `Install.bat` copies that folder to
+  `%LocalAppData%\Programs\OLED Screensaver`. A single-file .exe unpacks itself into `%TEMP%` on every start and
+  then writes a start-with-Windows entry, which is exactly the pair antivirus heuristics are written to catch; it
+  also meant a new path every build, which no allow-list can name. A folder install keeps one path forever, starts
+  without unpacking, and is one process instead of two.
+- **The Start Menu entry is a link to the program instead of a script-made shortcut.** The old code handed a
+  throw-away VBScript to `wscript.exe` — classic malware behaviour, and antivirus software holds the process, which
+  hung the app for half a minute on install. Windows' own shortcut object was tried as well: every call to it works
+  except "set the target path", which faults inside Windows' control-flow guard when called from Python. What works
+  is an NTFS hard link — a second name for the same .exe, in the Start Menu folder. Nothing is spawned, no extra
+  packages, and it carries the program's own icon. It cannot pass arguments, so clicking it opens the window, while
+  the start-with-Windows entry passes `--minimized` through the registry.
+- Installing **moves your start-with-Windows entry** to the installed copy instead of leaving it pointing at the
+  folder the installer was run from, and Settings → Apps now reports the real version and install folder.
+- Start with Windows is **one thing now: the value in your Run key.** The three paths this app can run from (the
+  `.py`, a loose `.exe`, the installed `.exe`) recognise each other's entry, so running one copy cannot delete
+  another's. If that value holds a command that is not from this app, the health check names it instead of calling
+  it ours. A leftover Startup-folder script or shortcut from an older version is cleared away, and the log says what
+  went.
+
+### Fixed
+
+- The taskbar could sit visibly solid for up to ten seconds after the PC woke or you unlocked the screen, because
+  nothing noticed the wake until the keep-alive timer happened to measure the bar.
+- The screensaver could fire on a **locked** screen: Windows shows its own screen then, and the app's black screen
+  waited behind it to be restored at your next keypress.
+- The install message reports the folder it installed into, and says plainly when no Start Menu entry could be made
+  rather than promising one that is not there.
+
+### Known
+
+- Windows may refuse the start-with-Windows entry (`Access denied`) for a program it does not know. That is an
+  antivirus autostart rule, not a problem with this program: it refuses it from the old single-file exe and the new
+  installed folder alike. The app says so in the App tab, the log and the health check, and does not try to sneak
+  around it. Allowing the program is the fix; the path to allow is now stable across updates.
+- From a process started as a service or by another program, Windows will not disclose the input desktop, so
+  Details may read `(not your session)`; the lock state then comes from the notifications alone.
+
+---
+
+## 1.3.0 — 2 December 2026
+
+The interface redesign. Tab names and their order did not move.
+
+### Added
+
+- One colour table per theme (background, card, field, button, hover, stroke, trough, text, muted, accent, good,
+  warning, bad) — every colour in the window comes from there, so dark and light stay coherent, and the title bar
+  follows.
+- A checkbox drawn here: a rounded box with a check mark, hover brightening, focus ring, Space or Enter to tick.
+  Tk's own indicator was an asterisk in a box.
+- **Scrolling pages**: every tab scrolls, with a scrollbar that only appears when the content is taller than the
+  window, which is why the window stayed a normal size instead of growing past 1000 px. The wheel scrolls the page
+  you are on, and moves between tabs when the pointer is over the row of tabs.
+- The coloured **status pill** in the header: Watching, Paused, Snoozed, Screen black, Display off, Off schedule,
+  Testing, Fading, Off, Needs setup, Problem.
+- A small **`Saved`** note after settings are written, which disappears by itself. Settings were already saved the
+  moment you changed them — now you can see it happen.
+- Long sentences **re-wrap when you drag the window edge** instead of leaving a column of air beside them.
+- **Esc hides the window**, the same as the X. Enter applies what you typed in a text field; Ctrl+Enter saves the
+  programs dialog. About shows the exact path of your settings file.
+
+### Changed
+
+- Every screen rebuilt as cards with a heading and a plain-language note; buttons flat with hover, pressed and
+  disabled states (disabled keeps its fill, so it still reads as a button); drop-downs, fields, spin boxes and
+  scrollbars given hairline borders and an accent focus ring.
+- **Text size (70–200 %)** now scales the whole interface — tabs and buttons included — and the window grows to
+  suit. It previously left tabs and buttons at the old size, so 140 % cut the tab labels off.
+- The wallpaper picker: search box with a tooltip, a shorter list, and clearer names — "Go back to whatever was
+  on" rather than "Automatic". The App and About tabs were re-balanced (App = Wallpaper Engine + this PC;
+  About = settings file + updates), and the Wallpaper Engine box shows the folder the app found instead of
+  sitting empty.
+
+### Fixed
+
+- The Wallpaper, Stats, Display and Details pages could fill themselves in empty: the tab-identity check pointed at
+  the frame inside the page rather than the page.
+- An error in the status-to-pill table took down the main loop each second, and swallowed the real message from the
+  log.
+- A slider showed no number until you dragged it; changing the text size could leave the window smaller than the
+  new fonts needed; at extreme text sizes the window could ask for a minimum larger than the screen, so the minimum
+  is now capped and the pages scroll.
+
+### Removed
+
+- The start-up shortcut route through `wscript.exe`: antivirus software held the process for half a minute and hung
+  the app on launch while it waited.
+
+---
+
+## 1.2.3 — 2 December 2026
+
+- **Start with Windows became a value in your own Run key**, no longer an `IdleBlack.vbs` script in the Startup
+  folder. Antivirus software treats a `.vbs` there as malware and removes it, which quietly switched autostart off
+  after every update reboot.
+- A copy only deletes a start-up entry that points at itself, so running the `.py` while the `.exe` is installed
+  cannot switch the other copy's autostart off, and a packaged `.exe` re-registers itself at launch so a rebuild
+  keeps its own entry.
+
+---
+
+## 1.1.0 → 1.2.2 — 27 November to 2 December 2026
+
+Five builds, not individually recorded. What arrived across them, as a whole:
+
+- **The Display tab**: monitors read from Windows (EDID), brand and model matched from vendor IDs and model-number
+  patterns, panel type classified, and **burn-in advice for your specific model** written up from the makers' own
+  manuals and support pages — including the on-screen-menu options a monitor has for panel care, and its presence
+  sensor where it reports one. Plus a "recommended settings" button that sets sensible values for the monitors
+  found, and a warning that the manual for your exact model outranks the app.
+- **Which screens go black**, chosen per screen rather than all-or-none, with Wallpaper Engine's screen numbering
+  matched against Windows' — and if Wallpaper Engine does not list the screen you picked, the app says so and still
+  blacks that screen instead of quietly blacking the first one.
+- **The taskbar transparency work made honest.** The app stopped trusting the Windows call that reports success and
+  started measuring the bar: it reads the strip of wallpaper above the bar with the effect off and on, three times
+  each, and words its verdict for the layers you have on. A keep-alive relearns what "see-through here" measures
+  every ten minutes (the wallpaper behind the bar drifts), takes the lower of two readings before acting, and
+  notices when Windows has built a new taskbar window and re-applies to that one. The clear-background and
+  whole-bar-fade layers now stack instead of excluding each other, and the tint slider goes down to 0.
+- First versions of the flat slider, tooltips, card styling and font picking that 1.3.0 finished, and of the header
+  status line.
+
+---
+
+## 1.0.0 — 24 November 2026
+
+The core, which has not changed shape since: the screen goes black through **Wallpaper Engine** after a set time
+without input, and whatever was showing comes back when you touch the mouse.
+
+- While black: windows minimised, desktop icons and the taskbar hidden, the display switched off a few minutes
+  later. Pauses for games, fullscreen video and calls (microphone or camera in use), or for programs you list.
+  Gradual fade option, a schedule, snooze, and *Test now* which reverts by itself.
+- Remembers what was showing and restores it, including after a crash while black; keeps a wallpaper picker from
+  Wallpaper Engine's own library, and watches what it is showing.
+- Tray icon (open, snooze an hour, test, quit), start with Windows, install into your programs folder with a Start
+  menu entry and an uninstaller that puts back what it changed, statistics of hours black versus on, export and
+  import of settings, a health check, dark mode and text-size scaling.
