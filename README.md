@@ -24,10 +24,15 @@ press a key. Nothing about Windows' own screensaver is touched.
   Only the OLED screens get the makers' care steps - panel cleaning, pixel shift, logo dimming - and a model number
   or "this one is an OLED" answer you type belongs to that one screen, not to all of them. Plus how many hours have
   been spent black versus on.
-- **Eight colour schemes** to pick from in the Appearance tab: the plain dark and light it started with (Sumi 墨 and
-  Paper 和紙) plus six dark ones named after Japanese colours - Sakura 桜, Matcha 抹茶, Ai 藍, Kintsugi 金継ぎ,
+- **Eight colour schemes** to pick from in the Taskbar & looks tab: the plain dark and light it started with (Sumi 墨
+  and Paper 和紙) plus six dark ones named after Japanese colours - Sakura 桜, Matcha 抹茶, Ai 藍, Kintsugi 金継ぎ,
   Momiji 紅葉 and Fuji 藤. Each carries the same set of colours, the tray icon takes the chosen theme's accent, and
   the self-test measures that text stays readable in all eight rather than leaving it to be eyeballed.
+- **Keeps itself up to date.** Once a day it asks GitHub whether a newer release exists, tells you with a
+  notification, shows you the release's own notes in a **What's new** window, and - if you say yes - downloads it,
+  checks its SHA-256 against the digest GitHub publishes for that file, and swaps its own folder over after closing.
+  It refuses to install a file it cannot check, and the next start says whether the swap really took. Untick **Ask
+  once a day whether there is a newer version** on the App tab and it never asks again.
 - **Starts with Windows** (a value in your own Run key, no services or scheduled tasks), and lives in the tray: its
   icon shows whether the app is watching, black, paused or needs you, and its right-click menu holds the snooze
   waits and the switches you would otherwise open the window for. It also has a health check that says which part of
@@ -44,7 +49,9 @@ press a key. Nothing about Windows' own screensaver is touched.
 
 Download the `…-windows-x64.zip` from the [releases page](../../releases), extract it somewhere permanent, and run
 `OLED Screensaver.exe`. Keep the `.exe` and the `_internal` folder together - that folder is the rest of the
-program. Nothing is installed system-wide, no administrator rights, no internet access.
+program. Nothing is installed system-wide and no administrator rights are needed. The only thing it ever fetches is
+one question to GitHub about whether a newer version exists, once at startup and about once a day; untick **Ask once
+a day whether there is a newer version** on the App tab and it makes no network calls at all.
 
 ## Build it yourself
 
@@ -70,10 +77,11 @@ separately whether to delete your settings.
 
 ## If something is not working
 
-Open the **Details** tab and press **Run health check**: it lists what it found, starting with whatever is broken.
+Open **Details** at the top right of the window and press **Run health check**: it lists what it found, starting with
+whatever is broken. Picking any tab puts the report away again.
 
 - **"Wallpaper Engine didn't answer"** - it is probably running as administrator, or not running.
-- **The taskbar looks solid again** - the Appearance tab has a **Check if it works** button that measures the bar
+- **The taskbar looks solid again** - the Taskbar & looks tab has a **Check if it works** button that measures the bar
   with the effect off and on and tells you which layer is refusing; the app re-applies it on its own otherwise.
 - **"Windows refused the autostart entry"** - antivirus software blocks autostart entries for programs it does not
   know, and this app deliberately does not try to sneak past that: allow the program in your antivirus software,

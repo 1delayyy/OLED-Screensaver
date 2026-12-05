@@ -9,6 +9,63 @@ right, the split between those builds is not.
 
 ---
 
+## 1.8.0 — 5 December 2026
+
+### Changed
+
+- **Nine tabs are five, and the settings sit in two columns instead of one long stack.** The row is now
+  **`Screensaver`**, **`Taskbar & looks`**, **`Screens`**, **`Stats`** and **`App`**: the wallpaper chooser and the
+  while-black switches went into `Screensaver`, the Wallpaper Engine folder and the About card into `App`, and each
+  page holds two columns of cards rather than one column you scroll down for a minute. Nothing was dropped — the same
+  controls are all still there, only nearer each other.
+- **The report is not somewhere you browse past any more.** `Details` is a button in the header now. A problem sends
+  you there and picking any tab takes it away again, so the report reads where the settings were instead of opening a
+  window on top of them.
+- **Long explanations wait until you ask.** A card opens with its heading and its switches; the sentences about *why*
+  a setting exists sit behind a **`Why?`** line inside the card, which opens them underneath and closes them again.
+  Hover-only tooltips were the other option and were turned down: they cannot be read while you are looking at the
+  setting they describe, and not at all from the keyboard.
+- **Text wraps to the width it is really given.** Wrapping used to be worked out from the window's width, which is a
+  guess as soon as a page is split into columns; it is measured from the page now. This is what makes two columns
+  safe to ship: the self-test fails if a card wants more room than the column it was given, if a heading has to break
+  onto a second line, if a table's last column drops under its own row, or if a page taller than the window gets a
+  scrollbar too thin to see. It measures every page twice, once at Text size 100% and once at 140%.
+
+### Added
+
+- **The app finds out about new versions itself, and installs them.** GitHub cannot send anything to a program, so
+  the program asks: twelve seconds after it starts, and about once a day after that. The old *address of a web page
+  that lists the latest version* box is gone — it asked you to paste a URL, which nobody ever did.
+- **What's new says what is new.** The notes on a GitHub release are written out of `CHANGELOG.md` when a version is
+  published, so that window shows the same words as the changelog, with **Not now**, **Skip this version** (kept, so
+  that version stops being mentioned) and a link to the release page. A version it has not mentioned before is
+  announced with a Windows notification too, and the tray's right-click menu has the same two things on it.
+- **Download and install does the whole thing.** It downloads the zip for Windows, checks its SHA-256 against the
+  digest GitHub publishes for that file, unpacks it beside the program, then closes and hands the last step to a
+  small script: wait for this process to be gone, move the old folder aside, move the new one into its place, start
+  the program again, then delete the old folder and itself. If the new files will not move in, the old ones are put
+  back and started, so a failed update leaves you with the program you already had. Every step is written to
+  `update-log.txt` in the folder above, because by then this app is gone and cannot explain a failure to anybody.
+- **A handover is believed only when the new version is the one actually running.** The next start compares its own
+  version with what was promised and says which of the two it is — on the App tab and in the health check. The script
+  cannot report to a program that is not running yet, so the app judges it instead of trusting it.
+- **It refuses where it would be guessing.** No digest published for the file, no zip of the program in the release,
+  or a program folder this copy may not write into (running from source has none) — the button stays greyed and the
+  card names the reason. Your settings live in `%APPDATA%`, so no part of an update touches them, and asking about
+  updates is a box you can untick.
+
+### Fixed
+
+- The page scrollbar was about five pixels wide, because in the `clam` theme the thickness comes from `arrowsize` and
+  not from `width`. It is now as thick as the text, and its arrow buttons are painted the colour of the trough so
+  they stop looking like something you have to hit.
+- Sliders, entry boxes, drop-downs and text boxes were asking for Tk's own defaults to be left alone — a canvas asks
+  for ten centimetres, an entry for thirty characters, a text box for eighty — which inflated every card that
+  contained one and pushed two-column pages past the window. They ask for what they need now, and the rows that still
+  could not fit were given a line of their own.
+
+---
+
 ## 1.7.0 — 3 December 2026
 
 ### Added
