@@ -2063,7 +2063,7 @@ def clean_display_models(raw):
 
 def panel_summary(displays, settings):
     """Every screen on one line: what this app treats it as, and how it knows. Used by the health check and the
-    Details tab, so a question like 'is it really detecting the panels?' can be answered from what's on screen."""
+    Details page, so a question like 'is it really detecting the panels?' can be answered from what's on screen."""
     if not displays:
         return "nothing has reported to Windows yet"
     words = {"oled": "OLED", "lcd": "LCD", "unknown": "not sure"}
@@ -2138,8 +2138,8 @@ def recommended_items(settings, taskbar_autohide, screen_count):
              ("Black screen after 3 minutes or less of no activity", settings["minutes"] <= 3),
              ("Hide desktop icons while black", bool(settings["hide_icons"])),
              ("Hide the taskbar while black", bool(settings["taskbar_while_black"] or taskbar_autohide)),
-             ("Always hide the taskbar (Appearance tab)", bool(taskbar_autohide)),
-             ("Turn the display off after a while (While black tab)", bool(settings["sleep_enabled"])),
+             ("Always hide the taskbar (Taskbar & looks tab)", bool(taskbar_autohide)),
+             ("Turn the display off after a while (Screensaver tab)", bool(settings["sleep_enabled"])),
              ("Don't black out during games, videos and calls", bool(settings["auto_pause"] and settings["call_pause"])),
              ("This app is on a dark theme", bool(settings["dark_mode"]))]
     if screen_count > 1:
@@ -2184,7 +2184,7 @@ def pick_model_target(displays, target=""):
 
 def build_display_report(displays, settings, taskbar_autohide, screen_count, model_override="",
                          per_screen_note=False):
-    """The text shown on the Display tab: every screen judged on its own, then the care steps for the screens that
+    """The text shown on the Screens tab: every screen judged on its own, then the care steps for the screens that
     are OLED. Each screen is described by the model number typed for that screen, or by what Windows reported;
     `model_override` is the box's text, used only when Windows reported nothing at all."""
     models = clean_display_models(settings.get("display_models"))
@@ -2259,7 +2259,7 @@ def build_display_report(displays, settings, taskbar_autohide, screen_count, mod
                   "brand. The steps this app knows are below in the meantime.", ""]
     else:
         lines += ["None of these screens looks like an OLED, so you don't need the black screen to protect against "
-                  "burn-in. Turning the display off after a while (While black tab) still saves power.", ""]
+                  "burn-in. Turning the display off after a while (Screensaver tab) still saves power.", ""]
     if quiet and care:
         joined = quiet[-1] if len(quiet) == 1 else ", ".join(quiet[:-1]) + " and " + quiet[-1]
         lines += [f"{joined}: no OLED care needed - this app reads "
@@ -2367,11 +2367,10 @@ class Slider(tk.Frame):
     """A flat slider with a round knob and the value beside the name: Tk's own tk.Scale looks forty years old.
     Keeps tk.Scale's get()/set() so the settings code is unchanged, and calls on_change when you let go."""
 
-    def __init__(self, parent, from_=0, to=100, value=None, resolution=1, label="", suffix="", length=240,
-                 on_change=None):
+    def __init__(self, parent, from_=0, to=100, value=None, resolution=1, label="", suffix="", on_change=None):
         super().__init__(parent)
         self.from_, self.to, self.resolution = from_, to, resolution
-        self.suffix, self.on_change, self.length = suffix, on_change, length
+        self.suffix, self.on_change = suffix, on_change
         self._value = from_ if value is None else value
         self._dragging = False
         self.row = tk.Frame(self)
@@ -2380,7 +2379,10 @@ class Slider(tk.Frame):
         self.name_label.pack(side="left")
         self.value_label = tk.Label(self.row, anchor="e", font="TkDefaultFont")
         self.value_label.pack(side="right")
-        self.canvas = tk.Canvas(self, height=26, highlightthickness=0, bd=0)
+        # A canvas asks for ten centimetres by default, which is wider than a card in a two-column tab: the slider
+        # is packed to fill whatever the card gives it, so the only thing a big request does is force the window
+        # wider than the settings in it need.
+        self.canvas = tk.Canvas(self, width=170, height=26, highlightthickness=0, bd=0)
         self.canvas.pack(fill="x")
         self._set_value(self._value)  # also writes the number beside the name
         self.canvas.bind("<Configure>", lambda e: self._paint())
@@ -2593,7 +2595,7 @@ class App:
         self._cur_state = "on"
         self._state_start = time.monotonic()
         self._wp_cache = None
-        self._wp_loaded = False       # the Wallpaper tab's list is filled the first time you open it
+        self._wp_loaded = False       # the wallpaper list is filled the first time the first tab is shown
         self._wp_now = None            # what Wallpaper Engine last said the main screen is showing
         self._stop = threading.Event()
         self._remembered_title = "detecting..."
@@ -2624,7 +2626,7 @@ class App:
             self._displays_loaded = True
         except Exception:
             log_error("detecting the monitors")
-        self.adopt_old_display_model()  # before the Display tab is built: it shows one screen's model number
+        self.adopt_old_display_model()  # before the Screens tab is built: it shows one screen's model number
         self.build_ui()
         self.apply_scale()
         self.refit()
@@ -2653,6 +2655,7 @@ class App:
         global UI_FAMILY
         UI_FAMILY = pick_ui_family(self.root)
         self._sliders, self._checks, self._tooltips, self._wraps = [], [], [], []
+        self._whys, self._cards = [], []  # every 'Why?' link, and every card heading, so the self-test can measure them
         self._last_startup_check = 0.0
         self._fonts, self._font_bases = {}, {}
         self._toast = self._toast_job = self._save_toast = None
@@ -2695,42 +2698,47 @@ class App:
         self.name_label = tk.Label(state_row, textvariable=self.name_var, bg=t["bg"], fg=t["muted"],
                                    font=self._font_for(10), anchor="w")
         self.name_label.pack(side="left", padx=(12, 0))
-        self._wraps.append((self.name_label, 240))
+        self._wrap_to(self.name_label, self.name_label.master, False, 240)  # the pill and buttons share the header
         self.name_label._bd_role = "good"
 
         tabs = self.tabs = ttk.Notebook(body)
         tabs.pack(fill="both", expand=True, pady=(12, 0))
-        self._tab_canvas = {}
-        pages = [self.scroll_tab(tabs, name) for name in
-                 ("Screensaver", "Wallpaper", "While black", "Appearance", "Display", "Stats", "App", "Details",
-                  "About")]
-        (main_tab, wall_tab, black_tab, look_tab, display_tab, stats_tab, app_tab, details_tab, about_tab) = \
-            (inner for _holder, inner in pages)
-        # what the notebook names when a tab is chosen is the page, not the frame you put widgets in
-        self.screensaver_tab, self.wall_tab = pages[0][0], pages[1][0]
-        self.stats_tab, self.display_tab, self.details_tab = (pages[5][0], pages[4][0], pages[7][0])
+        self._tab_canvas, self._columns = {}, {}
+        # Five places to look instead of nine: what the app does, how it looks, your screens, what it has done,
+        # and the app itself. Details is not somewhere you browse - it is where a problem sends you - so it joins
+        # the row only while you are reading it, and leaves again (see show_details and hide_details).
+        self._pages = {name: self.scroll_tab(tabs, name) for name in
+                       ("Screensaver", "Taskbar & looks", "Screens", "Stats", "App")}
+        self._details_page = self.scroll_tab(tabs, "Details", shown=False)
+        (main_tab, look_tab, display_tab, stats_tab, app_tab) = (inner for _holder, inner in self._pages.values())
+        (self.screensaver_tab, self.look_tab, self.display_tab, self.stats_tab) = \
+            (holder for holder, _inner in list(self._pages.values())[:4])
+        self.details_tab = self._details_page[0]
 
-        # ----- Screensaver tab -----
-        card = self.card(main_tab, "When to go black",
-                         "The screen goes black when you have not touched the mouse or keyboard for this long.")
+        # ----- Screensaver tab: going black, and what happens while it is -----
+        card = self.card(main_tab, "When to go black", column=0)
         self.enabled = tk.BooleanVar(value=self.s["enabled"])
         self.check(card, "Turn the screensaver on", self.enabled, self.on_change).pack(anchor="w")
         self.slider = self.slider_for(card, "Minutes of no activity", 1, 10, self.s["minutes"],
                                       on_change=self.on_change)
-        self.slider.pack(fill="x", pady=(8, 0))
-        self.min_label = self.label(card, "Changes Wallpaper to Black when no activity is detected", muted=True)
-        self.min_label.pack(anchor="w", pady=(2, 0))
+        self.slider.pack(fill="x", pady=(self.pixels(6), 0))
+        self.why(card, "The black screen is a Wallpaper Engine wallpaper, so nothing about Windows' own screensaver "
+                       "is touched, and your wallpaper comes straight back when you touch the mouse or press a key.")
 
-        card = self.card(main_tab, "Leave it alone when I'm busy")
+        card = self.card(main_tab, "Leave it alone when I'm busy", column=0)
         self.auto_pause = tk.BooleanVar(value=self.s["auto_pause"])
         self.check(card, "Pause while gaming or watching video", self.auto_pause, self.on_change).pack(anchor="w")
         self.call_var = tk.BooleanVar(value=self.s["call_pause"])
         self.check(card, "Pause during calls (microphone or camera in use)", self.call_var,
                    self.on_change).pack(anchor="w", pady=(6, 0))
-        self.button(card, "Add programs to pause for...", self.edit_programs).pack(anchor="w", pady=(8, 0))
+        self.button(card, "Add programs...", self.edit_programs).pack(
+            anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.why(card, "A game or a call is not walking away, and a screen going black in the middle of either is "
+                       "worse than no protection at all. What counts as busy: a fullscreen program, a video playing, "
+                       "a microphone or camera in use, or anything you add yourself.")
 
         card = self.card(main_tab, "Fade and schedule",
-                         "Optional: ease the screen to black instead of switching, or run to a timetable.")
+                         "Both optional.", column=1)
         row = self.row(card)
         row.pack(anchor="w")
         self.fade_on = tk.BooleanVar(value=self.s["fade_enabled"])
@@ -2740,14 +2748,13 @@ class App:
         self.label(row, "seconds", muted=True).pack(side="left")
         self.sched_on = tk.BooleanVar(value=self.s["schedule_enabled"])
         self.check(card, "Use a schedule", self.sched_on, self.on_change).pack(anchor="w", pady=(10, 0))
-        self.sched_modes = [("different", "Use a different timeout during these hours"),
-                            ("only", "Only run during these hours")]
+        self.sched_modes = [("different", "Different timeout in these hours"), ("only", "Only in these hours")]
         self.sched_mode_var = tk.StringVar(value=next(
             (label for key, label in self.sched_modes if key == self.s["schedule_mode"]), self.sched_modes[0][1]))
         combo = self.combo_for(card, self.sched_mode_var, [label for _, label in self.sched_modes], self.on_change)
         combo.pack(fill="x", pady=(6, 0))
-        row = self.row(card)
-        row.pack(anchor="w", pady=(8, 0))
+        row = self.row(card)  # times on one line, the timeout under it: all three side by side did not fit a column
+        row.pack(anchor="w", pady=(self.pixels(6), 0))
         self.label(row, "From").pack(side="left")
         self.sched_start = tk.StringVar(value=self.s["schedule_start"])
         start_entry = self.entry_for(row, self.sched_start, 6)
@@ -2756,6 +2763,8 @@ class App:
         self.sched_end = tk.StringVar(value=self.s["schedule_end"])
         end_entry = self.entry_for(row, self.sched_end, 6)
         end_entry.pack(side="left", padx=6)
+        row = self.row(card)
+        row.pack(anchor="w", pady=(self.pixels(4), 0))
         self.label(row, "timeout (min)").pack(side="left")
         self.sched_min = tk.IntVar(value=self.s["schedule_minutes"])
         sched_spin = self.spin_for(row, self.sched_min, 1, 60, 4)
@@ -2765,27 +2774,31 @@ class App:
             widget.bind("<Return>", lambda e: self.on_change())
 
         card = self.card(main_tab, "Windows' own screensaver",
-                         "Windows can start a screensaver of its own over the black screen, so the panel keeps "
-                         "showing a picture. This is what the Windows settings say right now.")
+                         ""
+                         "Its settings, as they stand right now.", column=1)
         self.screensaver_note = self.label(card, "")
         self.screensaver_note.pack(anchor="w")
         self.screensaver_btn = self.button(card, "Turn Windows' screensaver off", self.on_screensaver_fix)
-        self.screensaver_btn.pack(anchor="w", pady=(8, 0))
+        self.screensaver_btn.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.why(card, "Windows starts its own screensaver on the same idle clock this app uses and draws over the "
+                       "black wallpaper, so the panel goes back to showing a picture - and the ones that hold a "
+                       "still image or a clock are worse for an OLED than none. The button writes the same value the "
+                       "Windows settings write, and remembers what was there so you can put it back.")
         self.refresh_screensaver_note()
 
-        # ----- Wallpaper tab -----
-        card = self.card(wall_tab, "Go back to this wallpaper",
-                         "Wallpaper Engine keeps playing while the screen is black, so this is what comes back.")
+        # ----- what comes back, and what happens while the screen is black -----
+        card = self.card(main_tab, "What comes back",
+                         "Wallpaper Engine keeps playing all the while, so this is what returns.", column=1)
         self.build_restore_picker(card)
         self.watch_var = tk.BooleanVar(value=self.s["watch_wallpaper"])
-        watch = self.check(wall_tab, "Check what Wallpaper Engine shows in the background", self.watch_var,
+        watch = self.check(card, "Check what Wallpaper Engine shows in the background", self.watch_var,
                            self.on_change)
         watch.pack(anchor="w", pady=(10, 0))
         self.tip(watch, "Needed to remember the wallpaper to go back to. Turn it off if you notice flickering.")
 
-        # ----- While black tab -----
-        card = self.card(black_tab, "While the screen is black",
-                         "Everything here is undone the moment you move the mouse.")
+        # ----- and the black screen itself -----
+        card = self.card(main_tab, "While the screen is black",
+                         "All of it is undone when you move the mouse.", column=0)
         self.restore_win = tk.BooleanVar(value=self.s["restore_windows"])
         self.check(card, "Restore windows when I come back", self.restore_win, self.on_change).pack(anchor="w")
         self.icons_var = tk.BooleanVar(value=self.s["hide_icons"])
@@ -2795,18 +2808,21 @@ class App:
         row = self.row(card)
         row.pack(anchor="w", pady=(6, 0))
         self.sleep_on = tk.BooleanVar(value=self.s["sleep_enabled"])
-        self.check(row, "Then turn the display off after", self.sleep_on, self.on_change).pack(side="left")
+        self.check(row, "Turn the display off after", self.sleep_on, self.on_change).pack(side="left")
         self.sleep_min = tk.IntVar(value=self.s["sleep_minutes"])
         spin = self.spin_for(row, self.sleep_min, 1, 240, 4)
         spin.pack(side="left", padx=6)
         self.label(row, "min", muted=True).pack(side="left")
         spin.bind("<FocusOut>", lambda e: self.on_change())
         spin.bind("<Return>", lambda e: self.on_change())
+        self.why(card, "Black pixels still light up, so a panel that is switched off is properly resting. A display "
+                       "woken from its own sleep takes a second or two, and Windows needs no administrator rights "
+                       "to switch it.")
 
-        # ----- Appearance tab -----
+        # ----- Taskbar & looks tab -----
         card = self.card(look_tab, "This window",
-                         "The colours of this window only. What goes on the screen itself when it rests is black "
-                         "in every theme.")
+                         "This window's own colours. What goes on your screen when it rests is black in every "
+                         "in every theme.", column=0)
         self.theme_options = [(key, THEMES[key]["name"]) for key in THEME_ORDER]
         self.theme_var = tk.StringVar(value=self._theme_label(self.s["theme"]))
         self.combo_for(card, self.theme_var, [label for _, label in self.theme_options],
@@ -2815,8 +2831,8 @@ class App:
         self.scale_slider.pack(fill="x", pady=(10, 0))
 
         card = self.card(look_tab, "Taskbar",
-                         "Windows has no setting for a clear taskbar, so this app asks for it directly and keeps "
-                         "asking: Windows paints its own look back over the bar now and then.")
+                         ""
+                         "Windows has no setting for a clear taskbar, so this app asks for it directly.", column=1)
         self.taskbar = tk.BooleanVar(value=taskbar_hidden())  # ticked if the taskbar is already auto-hidden
         self.check(card, "Hide the taskbar (auto-hide)", self.taskbar, self.on_taskbar).pack(anchor="w")
         self.clear_var = tk.BooleanVar(value=self.s["taskbar_clear"])
@@ -2835,11 +2851,15 @@ class App:
         self.fade_level = self.slider_for(card, "Taskbar visibility", 5, 100, self.s["taskbar_fade_level"],
                                           1, "%", self.on_change)
         self.fade_level.pack(fill="x", pady=(8, 0))
-        self.button(card, "Check if it works", self.check_taskbar_clear).pack(anchor="w", pady=(10, 0))
+        self.button(card, "Check if it works", self.check_taskbar_clear).pack(
+            anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.why(card, "Windows paints its own look back over the bar now and then - after an update, after sleep, "
+                       "sometimes on its own - so the app keeps checking the bar on screen and asks again when "
+                       "Windows has won.")
         self.clear_note = self.label(card, "", muted=True)
         self.clear_note.pack(anchor="w", pady=(6, 0))
 
-        # ----- Display tab -----
+        # ----- Screens tab -----
         card = self.card(display_tab, "Which screen")
         self.label(card, "Minimise windows on:").pack(anchor="w")
         self.display_options = self.minimise_options()
@@ -2891,13 +2911,15 @@ class App:
         self.label(row, "Model number:").pack(side="left")
         self.display_model_var = tk.StringVar(value=self.s["display_model"])
         model_entry = self.entry_for(row, self.display_model_var)
-        model_entry.pack(side="left", fill="x", expand=True, padx=8)
+        model_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
         model_entry.bind("<FocusOut>", lambda e: self.on_display_option())
         model_entry.bind("<Return>", lambda e: self.on_display_option())
         self.display_model_var.trace_add("write", self._model_typed)  # update while you type, no need to press Enter
-        self.button(row, "Find instructions", self.on_display_option).pack(side="left")
         self.tip(model_entry, "The model number printed on the back of the screen chosen above. It sharpens the "
                               "advice: the app matches it against the OLED models it knows.")
+        # the button goes under the box rather than beside it: entry plus button is wider than a half-width card
+        self.button(card, "Find instructions", self.on_display_option).pack(
+            anchor="w", pady=(self.pixels(4), 0))
 
         card = self.card(display_tab, "Advice for this monitor")
         holder = self.row(card)
@@ -2907,15 +2929,17 @@ class App:
         self.display_text.configure(yscrollcommand=display_scroll.set)
         self.display_text.pack(side="left", fill="both", expand=True)
         display_scroll.pack(side="right", fill="y")
-        row = self.row(card)
-        row.pack(fill="x", pady=(10, 0))
-        self.button(row, "Detect again", self.refresh_display_info).pack(side="left")
-        self.button(row, "Look up my manual", self.lookup_manual).pack(side="left", padx=8)
-        self.button(row, "Apply recommended settings", self.apply_recommended).pack(side="left")
+        # one button per line: two side by side are wider than a half-width card once the Text size is turned up
+        self.button(card, "Detect again", self.refresh_display_info).pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.button(card, "Look up my manual", self.lookup_manual).pack(anchor="w", pady=(self.pixels(4), 0))
+        self.button(card, "Apply recommended settings", self.apply_recommended).pack(anchor="w",
+                                                                                     pady=(self.pixels(4), 0))
         self.refresh_display_choices()
 
         # ----- Stats tab -----
-        card = self.card(stats_tab, "Screen time")
+        # wide on purpose: the table's last column is mono text, and in a half-width card it wraps under its own
+        # row instead of sitting beside it
+        card = self.card(stats_tab, "Screen time", column="wide")
         self.stats_now = self.label(card, "")
         self.stats_now.pack(anchor="w")
         self.stats_view = self.label(card, "", mono=True)
@@ -2944,18 +2968,17 @@ class App:
         card = self.card(app_tab, "On this PC")
         self.install_note = self.label(card, self.install_status_text(), muted=True)
         self.install_note.pack(anchor="w")
-        row = self.row(card)
-        row.pack(anchor="w", pady=(8, 0))
-        install_btn = self.button(row, "Install on this PC", self.install_clicked)
-        install_btn.pack(side="left")
-        uninstall_btn = self.button(row, "Uninstall", self.uninstall_clicked)
-        uninstall_btn.pack(side="left", padx=8)
+        # stacked, because two buttons side by side are wider than a half-width card once the Text size is up
+        install_btn = self.button(card, "Install on this PC", self.install_clicked)
+        install_btn.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        uninstall_btn = self.button(card, "Uninstall", self.uninstall_clicked)
+        uninstall_btn.pack(anchor="w", pady=(self.pixels(4), 0))
         if not FROZEN:  # installing needs the packaged .exe
             install_btn.state(["disabled"])
             uninstall_btn.state(["disabled"])
 
-        # ----- About tab -----
-        card = self.card(about_tab, "Settings file")
+        # ----- still the App tab: your settings file, and updates -----
+        card = self.card(app_tab, "Your settings file", column="wide")
         self.label(card, f"{APP_NAME}  -  version {APP_VERSION}  -  made by {APP_AUTHOR}").pack(anchor="w")
         self.label(card, f"Your settings live in {SETTINGS_FILE}", muted=True).pack(anchor="w", pady=(4, 0))
         row = self.row(card)
@@ -2964,7 +2987,7 @@ class App:
         self.button(row, "Import settings", self.import_settings).pack(side="left", padx=8)
         self.button(row, "Reset to defaults", self.reset_settings).pack(side="left")
 
-        card = self.card(about_tab, "Updates")
+        card = self.card(app_tab, "Updates", column="wide")
         self.label(card, "Address of a web page that lists the latest version:").pack(anchor="w")
         self.update_url = tk.StringVar(value=self.s["update_url"])
         url_entry = self.entry_for(card, self.update_url)
@@ -2979,8 +3002,9 @@ class App:
         self.update_note = self.label(card, f"You have version {APP_VERSION}.", muted=True)
         self.update_note.pack(anchor="w", pady=(6, 0))
 
-        # ----- Details tab (shown right here - no pop-up window) -----
-        card = self.card(details_tab, "What this app can see", "Everything here is also written to the log file.")
+        # ----- Details page: added to the row of tabs only while a problem is being read -----
+        card = self.card(self._details_page[1], "What this app can see",
+                         "Everything here is also written to the log file.", column="wide")
         self.details_text = self.text_box(card, "TkFixedFont")
         self.details_text.pack(fill="both", expand=True)
         row = self.row(card)
@@ -2996,7 +3020,7 @@ class App:
         self.status = tk.Label(status_row, text="", bg=t["bg"], fg=t["fg"], justify="left", anchor="w",
                                font=self._font_for(10))
         self.status.pack(anchor="w")
-        self._wraps.append((self.status, 40))
+        self._wrap_to(self.status, self.status.master, False, 40)
         self.status._bd_role = "muted"
         bottom = tk.Frame(body, bg=t["bg"])
         bottom.pack(fill="x", pady=(10, 0))
@@ -3014,16 +3038,28 @@ class App:
         tabs.bind("<<NotebookTabChanged>>", self.on_tab_changed)
         self.root.bind_all("<MouseWheel>", self.on_wheel)
 
-    def scroll_tab(self, parent, name):
+    def _page_size(self):
+        """What a page asks the window to be, at the current Text size. Pages are deliberately wide enough for two
+        easy columns, and they grow with the words rather than squeezing the columns - but never past the screen,
+        because a page taller or wider than the screen scrolls instead."""
+        wide = min(self.pixels(700), self.root.winfo_screenwidth() - 120)
+        tall = max(280, min(self.pixels(640), self.root.winfo_screenheight() - 300))
+        return wide, tall
+
+    def scroll_tab(self, parent, name, shown=True):
         """One page of the notebook. Settings go in the inner frame; if they are taller than the window, the
-        page scrolls instead of the window having to grow to the height of the longest tab."""
+        page scrolls instead of the window having to grow to the height of the longest tab. 'shown' False builds
+        the page but leaves it out of the row of tabs, to be added when it is asked for."""
         t = self.theme
         holder = tk.Frame(parent, bg=t["bg"])
-        self.tabs.add(holder, text=name)
-        canvas = tk.Canvas(holder, bg=t["bg"], highlightthickness=0, bd=0, takefocus=0,
-                           width=int(430 * self.scale), height=int(370 * self.scale))
+        if shown:
+            self.tabs.add(holder, text=name)
+        # Two columns of cards need a wide page, and a page tall enough that most tabs need no scrolling at all.
+        wide, tall = self._page_size()
+        canvas = tk.Canvas(holder, bg=t["bg"], highlightthickness=0, bd=0, takefocus=0, width=wide, height=tall)
         bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
-        inner = tk.Frame(canvas, bg=t["bg"], padx=18, pady=14)
+        inner = tk.Frame(canvas, bg=t["bg"], padx=self.pixels(self.PAGE_PAD), pady=self.pixels(14))
+        inner._bd_page = True  # a page: card() knows to give it two columns
         item = canvas.create_window((0, 0), window=inner, anchor="nw")
         canvas.configure(yscrollcommand=bar.set)
         canvas.pack(side="left", fill="both", expand=True)
@@ -3035,6 +3071,7 @@ class App:
                 bar.pack(side="right", fill="y", before=canvas)
             else:
                 bar.pack_forget()
+            self.need_wraps()  # a page only knows its real width once it is showing, and that is when to re-wrap
 
         inner.bind("<Configure>", fit)
         canvas.bind("<Configure>", fit)
@@ -3068,43 +3105,161 @@ class App:
             self._font_bases[key] = size
         return self._fonts[key]
 
-    def card(self, parent, title=None, note=None):
-        """A panel of settings with a heading. Returns the frame to pack controls into."""
+    # How far apart things sit. One place for these, because spacing chosen per widget is how a window ends up
+    # looking uneven without anyone being able to say why.
+    ROW_GAP, CARD_GAP, COLUMN_GAP, CARD_PAD = 8, 14, 14, 16
+    PAGE_PAD, MAX_LINE = 18, 470  # a page's own margin, and the widest a line of prose should ever get
+
+    def pixels(self, count):
+        """Spacing in real pixels, grown or shrunk with the Text size setting."""
+        return int(count * self.scale)
+
+    def _card_of(self, widget):
+        """The card a widget is inside - the padded frame, not a row within it - or None for a header label or a
+        dialog's own frame."""
+        while widget is not None and widget.master is not None:
+            if getattr(widget, "_bd_card", False) and not getattr(widget, "_bd_row", False):
+                return widget
+            widget = widget.master
+        return None
+
+    def _text_room(self, parent, inset=0):
+        """For a label made in 'parent': what its text has to fit inside, and how much of that it does not get.
+        'frame' is the page (or the dialog's own frame) whose width the label follows - not the card, because a
+        card's own width is decided from its text, which is what we are working out. 'wide' says whether the card
+        spans the page or shares it with the column beside it."""
+        card = self._card_of(parent)
+        if card is not None:
+            page = self._page_of(card)
+            return page or card, getattr(card, "_bd_column", False), 2 * self.CARD_PAD + inset
+        return parent, False, inset
+
+    def _page_of(self, widget):
+        """The scrollable page a widget is inside, or None (the header, a dialog)."""
+        while widget is not None and widget.master is not None:
+            if getattr(widget, "_bd_page", False):
+                return widget
+            widget = widget.master
+        return None
+
+    def _wrap_to(self, widget, frame, wide, inset):
+        """Remember that 'widget' wraps inside 'frame' (a card's column, a whole page, or a dialog frame) less
+        'inset' pixels; see update_wraps()."""
+        self._wraps.append((widget, frame, wide, inset))
+
+    def need_wraps(self):
+        """Re-wrap the text once the pending geometry has settled. A page's cards are only given their width
+        after the page itself is, so measuring during a Configure event reads the size from before the move."""
+        if not getattr(self, "_wrap_job", None):
+            self._wrap_job = self.root.after_idle(self._wrap_now)
+
+    def _wrap_now(self):
+        self._wrap_job = None
+        try:
+            self.update_wraps()
+        except tk.TclError:  # the window was closed while this was waiting
+            pass
+
+    def _page_columns(self, page):
+        """The two frames a page's cards sit in, made the first time a card asks for one. Two columns instead of
+        one long stack: fewer scrolls, and the short cards stop leaving half the window empty."""
+        key = str(page)
+        if key not in self._columns:
+            strip = tk.Frame(page, bg=self.theme["bg"])
+            strip.pack(fill="x")
+            frames = []
+            # grid with one uniform group: pack shares out only the *spare* width, so two columns holding
+            # different amounts of stuff come out different widths and the narrower one gets clipped. The gap is
+            # split between the two so neither column's content is wider than the other's
+            for index in (0, 1):
+                strip.columnconfigure(index, weight=1, uniform="two-columns")
+                col = tk.Frame(strip, bg=self.theme["bg"])
+                col._bd_column = True
+                half_gap = self.pixels(self.COLUMN_GAP) // 2
+                col.grid(row=0, column=index, sticky="nsew",
+                         padx=(0, half_gap) if index == 0 else (half_gap, 0))
+                frames.append(col)
+            self._columns[key] = (frames, [0])  # the counter is which column the next card goes in
+        return self._columns[key]
+
+    def card(self, parent, title=None, note=None, column=None):
+        """A panel of settings with a heading. Returns the frame to pack controls into.
+
+        Give it a page and it picks which of that page's two columns to fill next (or the one you name), so the
+        cards read in order down the left and then down the right without anyone counting.
+
+        'note' is for one short line saying what the card covers. Anything longer explains a setting rather than
+        heading a card, and belongs behind why() - a card that opens with a paragraph makes you read three
+        sentences before you can see what there is to change."""
+        if getattr(parent, "_bd_page", False) and column != "wide":
+            frames, counter = self._page_columns(parent)
+            parent = frames[counter[0] % len(frames)] if column is None else frames[column]
+            counter[0] += 1
         t = self.theme
         box = tk.Frame(parent, bg=t["card"], highlightthickness=1, highlightbackground=t["stroke"])
-        box.pack(fill="x", pady=(0, 12))
-        inner = tk.Frame(box, bg=t["card"], padx=16, pady=14)
+        box.pack(fill="x", pady=(0, self.pixels(self.CARD_GAP)))
+        inner = tk.Frame(box, bg=t["card"], padx=self.pixels(self.CARD_PAD), pady=self.pixels(13))
         inner.pack(fill="x")
-        inner._bd_card = True
+        inner._bd_card, inner._bd_column = True, getattr(parent, "_bd_column", False)
+        heading = None
         if title:
-            self.label(inner, title, bold=True, size=12).pack(anchor="w")
+            heading = self.label(inner, title, bold=True, size=11)
+            heading.pack(anchor="w")
         if note:
-            self.label(inner, note, muted=True).pack(anchor="w", pady=(2, 6))
+            self.label(inner, note, muted=True, size=9).pack(anchor="w", pady=(2, self.pixels(4)))
+        self._cards.append((box, heading))  # so a test can measure the heading's line and the card's width
         return inner
 
     def row(self, parent):
         """A horizontal strip inside a card (a checkbox with a number box next to it, a button group...)."""
         frame = tk.Frame(parent, bg=self.theme["card"] if getattr(parent, "_bd_card", False) else self.theme["bg"])
-        frame._bd_card = getattr(parent, "_bd_card", False)
+        frame._bd_card, frame._bd_row = getattr(parent, "_bd_card", False), True
         return frame
 
-    def label(self, parent, text, muted=False, bold=False, size=10, mono=False, slack=112, role=None):
-        """A label. 'slack' is how much of the window's width the margins take, so the text wraps to fit;
-        'role' is the colour it owns in the theme (see _colour_for)."""
+    def why(self, parent, text):
+        """A card's explanation, behind one word. These sentences are worth reading - just not before the setting
+        they describe - so the control comes first and 'Why?' opens the sentence underneath it."""
+        strip = self.row(parent)
+        strip.pack(anchor="w", pady=(self.pixels(5), 0))
+        link = tk.Label(strip, text="Why?", bg=self.theme["card"], fg=self.theme["accent"],
+                        font=self._font_for(9, bold=True), cursor="hand2")
+        link._bd_role = "accent"
+        link.pack(side="left")
+        detail = self.label(parent, text, muted=True, size=9)
+        box = {"open": False}
+
+        def toggle():
+            box["open"] = not box["open"]
+            detail.pack_forget()
+            if box["open"]:
+                detail.pack(anchor="w", pady=(2, 0))
+            link.config(text="Hide" if box["open"] else "Why?")
+
+        link.bind("<Button-1>", lambda _event: toggle())
+        self._whys.append((link, detail))
+        return link
+
+    def label(self, parent, text, muted=False, bold=False, size=10, mono=False, inset=0, role=None):
+        """A label. Its text wraps to the width of the card or page it sits in; 'inset' is how much of that width
+        something beside it takes - a checkbox's box, a button in the same row."""
         t = self.theme
         on_card = getattr(parent, "_bd_card", False)
         widget = tk.Label(parent, text=text, bg=t["card"] if on_card else t["bg"],
                           fg=t["muted"] if muted else t["fg"], font=self._font_for(size, bold, mono),
                           justify="left", anchor="w", wraplength=int(340 * self.scale))
         widget._bd_role = role or ("muted" if muted else "fg")
-        if slack:
-            self._wraps.append((widget, slack))
+        frame, wide, room = self._text_room(parent, inset)
+        self._wrap_to(widget, frame, wide, room)
         return widget
 
     def check(self, parent, text, var, command=None):
         widget = Check(parent, text, var, command)
         widget.retheme(self.theme, self.scale)
         self._checks.append(widget)
+        # a tick's words have to wrap with the rest of the card, or one long sentence pushes the card past the
+        # half of the window it was given; 46 px is the box itself and the gap beside it
+        frame, wide, room = self._text_room(parent, 46)
+        self._wrap_to(widget.text_label, frame, wide, room)
         return widget
 
     def button(self, parent, text, command, primary=False):
@@ -3114,10 +3269,15 @@ class App:
         return ttk.Button(parent, text=text, command=command, style=style)
 
     def entry_for(self, parent, var, width=None):
-        return ttk.Entry(parent, textvariable=var, width=width)
+        # an entry nobody gave a width defaults to thirty characters, which is wider than a card in a two-column
+        # tab ever is; they are all packed to fill, so a small number only says what it asks for when there is no
+        # room to spare
+        return ttk.Entry(parent, textvariable=var, width=width if width is not None else 12)
 
-    def combo_for(self, parent, var, values, command):
-        combo = ttk.Combobox(parent, textvariable=var, values=list(values), state="readonly")
+    def combo_for(self, parent, var, values, command, width=10):
+        # a drop-down asks for twenty characters unless told otherwise, which is wider than a column: packed to
+        # fill, the small number here only says what it wants when the card is squeezed - it still shows the lot
+        combo = ttk.Combobox(parent, textvariable=var, values=list(values), state="readonly", width=width)
         combo.bind("<<ComboboxSelected>>", lambda e: command())
         return combo
 
@@ -3136,7 +3296,10 @@ class App:
 
     def text_box(self, parent, font):
         t = self.theme
-        box = tk.Text(parent, wrap="word", height=9, font=font, relief="flat", highlightthickness=1,
+        # width is in characters, so a big number would make the box set the window's minimum size - and grow the
+        # window's minimum every time the Text size is turned up. These boxes are packed to fill, so the number
+        # only needs to be enough to read one short line when there is no room at all.
+        box = tk.Text(parent, wrap="word", width=16, height=9, font=font, relief="flat", highlightthickness=1,
                       highlightbackground=t["stroke"], bg=t["field"], fg=t["fg"], insertbackground=t["fg"],
                       padx=10, pady=8, spacing2=2)
         return box
@@ -3186,7 +3349,7 @@ class App:
         return THEMES[key]["name"] if key in THEMES else THEMES["dark"]["name"]
 
     def _theme_key(self):
-        """Which theme the Appearance tab's list is pointing at, or the one in the settings before that list exists."""
+        """Which theme the Taskbar & looks tab's list is pointing at, or the one in the settings before that list exists."""
         if not hasattr(self, "theme_var"):
             return self.s["theme"] if self.s.get("theme") in THEMES else "dark"
         return next((key for key, label in self.theme_options if label == self.theme_var.get()), "dark")
@@ -3255,10 +3418,19 @@ class App:
         style.map("TCombobox", fieldbackground=[("readonly", t["field"])], foreground=[("readonly", t["fg"])],
                   selectbackground=[("readonly", t["field"])], selectforeground=[("readonly", t["fg"])],
                   bordercolor=[("focus", t["accent"]), ("readonly", t["stroke"])], arrowcolor=[("pressed", t["accent"])])
-        style.configure("TScrollbar", background=t["button"], troughcolor=t["bg"], bordercolor=t["bg"],
-                        arrowcolor=t["bg"], relief="flat", borderwidth=0, arrowsize=1, width=10,
+        # A scrollbar you cannot see or hit is worse than none. In Tk's 'clam' theme the arrow size is what sets
+        # the bar's thickness, so the arrows are painted the same colour as the trough - invisible - and the size
+        # is left at the eleven pixels that make the thumb wide enough to press.
+        style.configure("TScrollbar", background=t["trough"], troughcolor=t["bg"], bordercolor=t["bg"],
+                        arrowcolor=t["bg"], relief="flat", borderwidth=0, arrowsize=max(8, self.pixels(10)),
                         sliderrelief="flat")
         style.map("TScrollbar", background=[("active", t["hover"])])
+        # the arrow elements take their colour from the bar itself, which would leave two grey blocks at either
+        # end; painted the trough colour they disappear, and the wheel or the thumb does the scrolling anyway
+        for part in ("uparrow", "downarrow"):
+            style.configure(f"Vertical.Scrollbar.{part}", background=t["bg"], arrowcolor=t["bg"], borderwidth=0,
+                            relief="flat")
+            style.map(f"Vertical.Scrollbar.{part}", background=[("active", t["bg"])])
         style.configure("TFrame", background=t["bg"])
         style.configure("TLabel", background=t["bg"], foreground=t["fg"])
 
@@ -3425,15 +3597,32 @@ class App:
             log_error("reading the saved wallpaper (the file was damaged and has been discarded)")
         STATE_FILE.unlink(missing_ok=True)
 
+    def _tab_names(self):
+        """The pages in the row right now, as the notebook names them."""
+        return [str(tab) for tab in self.tabs.tabs()]
+
     def show_details(self):
-        """Switch to the Details tab (no pop-up window) and refresh what it shows."""
+        """Open the report page. It is not one of the five tabs you browse - it is where a problem sends you - so it
+        joins the row while you are reading it and leaves again when you pick a tab. No pop-up window."""
+        if str(self.details_tab) not in self._tab_names():
+            self.tabs.add(self._details_page[0], text="Details")
         self.tabs.select(self.details_tab)
         self.refresh_details()
 
+    def hide_details(self):
+        """Take the report out of the row again. Its widgets are only hidden, so the next look is instant."""
+        if str(self.details_tab) in self._tab_names():
+            self.tabs.forget(self.details_tab)
+
     def on_tab_changed(self, _event=None):
         selected = self.tabs.select()
+        if selected != str(self.details_tab):
+            self.hide_details()  # any real tab: the report has finished its job
         if selected == str(self.screensaver_tab):
             self.refresh_screensaver_note()  # Windows may have put its own screensaver back since the window opened
+            if not self._wp_loaded:  # the wallpaper pick list sits on this page, and filling it costs a call
+                self._wp_loaded = True
+                self._refill_wallpapers()
         elif selected == str(self.details_tab):
             self.refresh_details()
         elif selected == str(self.stats_tab):
@@ -3443,9 +3632,7 @@ class App:
                 self.render_display_report()  # what is switched on in the app may have changed
             else:
                 self.refresh_display_info()
-        elif selected == str(self.wall_tab) and not self._wp_loaded:
-            self._wp_loaded = True
-            self._refill_wallpapers()
+        self.need_wraps()  # a page shown for the first time now has real widths to wrap its text into
 
     def refresh_details(self):
         try:
@@ -3494,7 +3681,7 @@ class App:
     def _watch_once(self, state):
         """Ask Wallpaper Engine what it is showing - but only when needed. Starting its command-line program is the
         one thing here that can disturb the screen, so it happens only when its settings file changed or every two
-        minutes, never while a game, video or call is active, and never if you switched it off in the Wallpaper tab.
+        minutes, never while a game, video or call is active, and never if you switched it off on the first tab.
         Returns True if it asked."""
         if not (self.s["watch_wallpaper"] and self.we_dir) or self.is_black or self._busy:
             return False
@@ -3817,7 +4004,7 @@ class App:
         self.tip(search_entry, "Type to narrow the list, press Enter to apply the first match.")
         holder = self.row(box)
         holder.pack(fill="both", expand=True, pady=6)
-        listbox = tk.Listbox(holder, height=6, highlightthickness=1, relief="flat", exportselection=False)
+        listbox = tk.Listbox(holder, width=24, height=5, highlightthickness=1, relief="flat", exportselection=False)
         self.wp_listbox = listbox
         scrollbar = ttk.Scrollbar(holder, orient="vertical", command=listbox.yview)
         listbox.configure(yscrollcommand=scrollbar.set)
@@ -3889,13 +4076,14 @@ class App:
             self.refresh_name()
 
         search.trace_add("write", refill)
+        # two buttons side by side are wider than a half-width card, so the one you press least goes underneath
         row = self.row(box)
         row.pack(fill="x", pady=(6, 0))
         self.button(row, "Go back to whatever was on", use_auto).pack(side="left")
-        self.button(row, "Refresh list", lambda: (self.list_wallpapers(refresh=True), refill())).pack(side="left",
-                                                                                                       padx=8)
+        self.button(box, "Refresh list", lambda: (self.list_wallpapers(refresh=True), refill())).pack(
+            anchor="w", pady=(self.pixels(4), 0))
         show_current()
-        self._refill_wallpapers = refill  # filled the first time the Wallpaper tab is opened
+        self._refill_wallpapers = refill  # filled the first time the first tab is shown
 
     # ----- schedule, fade, settings file, updates, health check, log -----
     def _int_from(self, var, low, high, fallback):
@@ -4153,7 +4341,7 @@ class App:
             add("OK", "Panels: " + panel_summary(self._displays, self.s))
         else:
             add("WARN", "No monitor has reported its details to Windows, so this app can't tell what kind of panel "
-                        "you have - press Detect again in the Display tab, or type the model number there")
+                        "you have - press Detect again on the Screens tab, or type the model number there")
         try:
             probe = APP_DIR / ".write_test"
             probe.write_text("x")
@@ -4455,7 +4643,7 @@ class App:
         save_settings(self.s)
 
     def _per_screen_note(self):
-        """True until the Display tab has explained, once, that each screen now answers for itself."""
+        """True until the Screens tab has explained, once, that each screen now answers for itself."""
         return self.s.get("panel_type", "auto") != "auto" and not self.s.get("panel_split_note")
 
     def render_display_report(self):
@@ -4466,7 +4654,8 @@ class App:
                                         max(1, len(list_monitors())), self.display_model_var.get(), explain)
         except Exception:
             log_error("describing the display")
-            text = "Something went wrong while describing your display - see the log in the Details tab."
+            text = ("Something went wrong while describing your display - press Details at the top of the "
+                    "window to read the log.")
         self.display_text.delete("1.0", "end")
         self.display_text.insert("1.0", text)
         if explain:
@@ -4754,27 +4943,52 @@ class App:
                 font.configure(size=max(7, int(round(self._font_bases[key] * self.scale))))
             except tk.TclError:
                 del self._fonts[key]
+        wide, tall = self._page_size()  # the pages set the window's size, so they have to grow with the words
+        for canvas in self._tab_canvas.values():
+            try:
+                canvas.configure(width=wide, height=tall)
+            except tk.TclError:
+                pass
 
     def refit(self):
         """Smallest allowed window = what the content needs at this text size; grow the window if it's smaller."""
         self.root.update_idletasks()
-        # at a huge text size the content can outgrow the screen: the window must stay usable, and pages scroll
-        need_w = min(self.root.winfo_reqwidth(), self.root.winfo_screenwidth() - 40)
+        # at a huge text size the content can outgrow the screen: the window must stay usable, and pages scroll.
+        # Never narrower than two comfortable columns, because squeezing them to a strip each is worse than scrolling
+        need_w = max(self.pixels(520), min(self.root.winfo_reqwidth(), self.root.winfo_screenwidth() - 40))
         need_h = min(self.root.winfo_reqheight(), self.root.winfo_screenheight() - 80)
         self.root.minsize(need_w, need_h)
         cur_w, cur_h = self.root.winfo_width(), self.root.winfo_height()
         self.root.geometry(f"{max(cur_w, need_w)}x{max(cur_h, need_h)}")
-        self.update_wraps()
+        self.need_wraps()  # the new geometry is only applied after this returns, and that is the width to use
 
     def update_wraps(self):
-        """Text uses the window's width: long sentences re-wrap when you drag the edge instead of leaving a
-        column of air beside them."""
-        width = self.root.winfo_width()
-        if width < 50:
+        """Text wraps to the width it is really given, so a long sentence re-wraps when you drag the window's edge
+        instead of leaving a column of air beside it. The width is worked out from the page, not from the card:
+        a card is as wide as its text wants to be, so asking it would be going in circles."""
+        if self.root.winfo_width() < 50:
             return
-        for widget, slack in self._wraps:
+        page_width = {}
+        for widget, frame, wide, inset in self._wraps:
             try:
-                widget.configure(wraplength=max(int(180 * self.scale), width - slack))
+                key = str(frame)
+                if key not in page_width:
+                    measured = frame.winfo_width()
+                    # a page that is not showing yet reports no width, so assume the window it lives in; the real
+                    # number arrives with the page's first Configure and this runs again for it
+                    page_width[key] = measured if measured > 20 else self.root.winfo_width()
+                content = page_width[key] - self.pixels(2 * self.PAGE_PAD)
+                if getattr(frame, "_bd_page", False):  # a page: cards fill it, or half of it
+                    if wide:
+                        half = self.pixels(self.COLUMN_GAP) // 2
+                        room = (content - 2 * half) // 2 - self.pixels(2 * self.CARD_PAD)
+                    else:
+                        room = content - self.pixels(2 * self.CARD_PAD)
+                else:  # the header, or a window of its own: the frame is what it is
+                    room = page_width[key]
+                room = max(int(140 * self.scale), min(room - self.pixels(inset), self.pixels(self.MAX_LINE)))
+                if int(widget.cget("wraplength") or 0) != room:  # writing the same number again would fire another
+                    widget.configure(wraplength=room)            # Configure, and fitting a page asks for this again
             except tk.TclError:
                 pass
 

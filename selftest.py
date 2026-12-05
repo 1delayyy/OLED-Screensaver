@@ -21,6 +21,7 @@ import shutil
 import sys
 import threading
 import time
+import tkinter as tk
 from ctypes import wintypes
 from pathlib import Path
 
@@ -28,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("TEMP", str(Path.home()))) / "OLED Screensaver selftest"
 SHOTS = WORK / "pictures"
 EVENTS = ("lock", "unlock", "sleep", "resume", "displays")
-TABS = ("Screensaver", "Wallpaper", "While black", "Appearance", "Display", "Stats", "App", "Details", "About")
+TABS = ("Screensaver", "Taskbar & looks", "Screens", "Stats", "App")
 FAILURES = []
 
 
@@ -79,9 +80,18 @@ def own_window():
             found.append(hwnd)
         return True
 
-    keep = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)(each)
+    keep = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, ctypes.c_ssize_t)(each)
     user32.EnumWindows(keep, 0)
-    return found[0] if found else None
+    if not found:
+        return None
+    # the biggest window, not the topmost: a 'Saved' toast is on top for a second and would otherwise be
+    # the thing in the photograph
+    def area(hwnd):
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        return (rect.right - rect.left) * (rect.bottom - rect.top)
+
+    return max(found, key=area)
 
 
 def shoot(name):
@@ -157,14 +167,45 @@ def widgets_in_page(app):
     return count(canvas)
 
 
+def layout_checks(app, root):
+    """Measure the page that is showing right now: does any card want more width than its column gives it, does
+    any heading have to wrap, and does any table lose a column to wrapping? All three mean the columns are too
+    tight, and none of them shows up in a screenshot until you look hard for it. Heights are compared against the
+    same words in the same font with wrapping turned off, so this asks Tk rather than doing sums.
+    Returns (wrapped_headings, too_wide_cards, folded_tables)."""
+    control = tk.Label(root, text="")
+    root.update_idletasks()
+    wrapped, too_wide, folded = [], [], []
+    for box, heading in app._cards:
+        column = box.master
+        if column.winfo_width() <= 4:  # a page that is not showing has no real widths to compare against
+            continue
+        if box.winfo_reqwidth() > column.winfo_width() + 2:
+            too_wide.append(f"{str(heading.cget('text')) if heading else 'an untitled card'} wants "
+                            f"{box.winfo_reqwidth()}px, the column gives {column.winfo_width()}px")
+        if heading is not None:
+            control.configure(text=heading.cget("text"), font=heading.cget("font"), wraplength=0)
+            root.update_idletasks()
+            if heading.winfo_reqheight() > control.winfo_reqheight() + 2:
+                wrapped.append(str(heading.cget("text")))
+    for widget, _frame, _wide, _inset in app._wraps:  # a label holding a table lines its columns up with spaces
+        text = str(widget.cget("text"))
+        if "\n" not in text or not widget.winfo_ismapped():
+            continue
+        control.configure(text=text, font=widget.cget("font"), wraplength=0)
+        root.update_idletasks()
+        if widget.winfo_reqheight() > control.winfo_reqheight() + 2:
+            folded.append(f"{text.splitlines()[0]!r} and its {text.count(chr(10)) + 1} rows")
+    control.destroy()
+    return wrapped, too_wide, folded
+
+
 def main():
     quick = "--quick" in sys.argv
     module = prepare()
     print(f"{module.APP_NAME} {module.APP_VERSION} self-test (screensaver off, working folder {WORK})\n")
     check("the version is a number Windows and Settings can read",
           all(part.isdigit() for part in module.APP_VERSION.split(".")[:2]), module.APP_VERSION)
-
-    import tkinter as tk
 
     root = tk.Tk()
     app = module.App(root, False)
@@ -176,17 +217,84 @@ def main():
 
         names = [app.tabs.tab(tab, "text") for tab in app.tabs.tabs()]
         check("every tab is there in the expected order", tuple(names) == TABS, ", ".join(names))
+        check("the report is not somewhere you browse past", "Details" not in names, f"row is: {', '.join(names)}")
+        wrapped, squeezed, folded = [], [], []
         for index, name in enumerate(names):
             app.tabs.select(index)
             app.on_tab_changed()
             root.update()
+            fold, tight, rows = layout_checks(app, root)  # only the page showing now has real widths to measure
+            wrapped, squeezed, folded = wrapped + fold, squeezed + tight, folded + rows
             filled = widgets_in_page(app)
+            shot = f"dark-{index + 1}-{'-'.join(name.lower().replace('&', '').split())}.png"
             if quick:
                 check(f"the {name} tab has content", filled > 4, f"{filled} widgets")
             elif check(f"the {name} tab has content", filled > 4, f"{filled} widgets"):
-                shoot(f"dark-{index + 1}-{name.lower().replace(' ', '-')}.png")
+                shoot(shot)
 
         print()
+        # five tabs instead of nine is only a good idea if the settings all survived the move and are still split
+        # sensibly, so count them rather than trusting the layout code
+        counts = {}
+        for page in ("Screensaver", "Taskbar & looks", "Screens"):
+            inner = app._pages[page][1]
+            frames, _counter = app._columns[str(inner)]
+            counts[page] = tuple(len(col.winfo_children()) for col in frames)
+        check("the first page's cards are split between two columns", counts["Screensaver"] == (3, 3),
+              f"Screensaver {counts['Screensaver']}, Taskbar & looks {counts['Taskbar & looks']}, "
+              f"Screens {counts['Screens']}")
+        check("no card is alone down a column of its own",
+              all(abs(a - b) <= 1 for a, b in counts.values()), str(counts))
+        check("no card heading wraps onto a second line", not wrapped, ", ".join(wrapped[:3]))
+        check("no card wants more width than the column it was given", not squeezed, ", ".join(squeezed[:3]))
+        check("no table's columns get pushed onto a second line", not folded, ", ".join(folded[:3]))
+        # a tall page must be scrollable by eye as well as by wheel: Tk's arrows decide a clam scrollbar's
+        # thickness, and get that wrong and the bar is a one-pixel line nobody can find or press
+        thin = []
+        for index, name in enumerate(names):
+            app.tabs.select(index)
+            app.on_tab_changed()
+            root.update()
+            canvas = app._tab_canvas[app.tabs.select()]
+            page = canvas.winfo_children()[0]
+            for bar in (child for child in canvas.master.winfo_children() if child.winfo_class() == "TScrollbar"):
+                if page.winfo_reqheight() > canvas.winfo_height() + 4 and bar.winfo_width() < 9:
+                    thin.append(f"{name} ({bar.winfo_width()}px)")
+        check("a page taller than the window gets a scrollbar you can see", not thin, ", ".join(thin))
+        app.tabs.select(0)  # the Why? to be tested is on this page, and an unmapped page reports nothing mapped
+        app.on_tab_changed()
+        root.update()
+        hidden, shown = app._whys[0]
+        hidden.event_generate("<Button-1>")
+        root.update()
+        opened, text_open = shown.winfo_ismapped(), str(shown.cget("text"))
+        hidden.event_generate("<Button-1>")
+        root.update()
+        check("a card's Why? opens its explanation and closes it again",
+              bool(opened) and len(text_open) > 60 and not shown.winfo_ismapped(),
+              f"{len(text_open)} characters, and it says {hidden.cget('text')!r} again after closing")
+        check("every long explanation is behind a Why?, not printed on the card",
+              len(app._whys) >= 4, f"{len(app._whys)} explanations tucked away")
+
+        app.show_details()
+        root.update()
+        check("the report opens where the settings were, not in a pop-up",
+              app.tabs.select() == str(app.details_tab) and len(str(app.details_text.get("1.0", "end"))) > 200,
+              f"{len(app.tabs.tabs())} tabs in the row while it is open")
+        app.tabs.select(0)
+        app.on_tab_changed()
+        root.update()
+        check("picking a real tab puts the report away again", "Details" not in
+              [app.tabs.tab(tab, "text") for tab in app.tabs.tabs()], f"{len(app.tabs.tabs())} tabs")
+        app.show_details()
+        root.update()
+        check("and it opens again with the same widgets, not a fresh empty one",
+              widgets_in_page(app) > 4, f"{widgets_in_page(app)} widgets")
+        fold, tight, rows = layout_checks(app, root)
+        wrapped, squeezed, folded = wrapped + fold, squeezed + tight, folded + rows
+        app.tabs.select(0)
+        app.on_tab_changed()
+        root.update()
         roles = {tuple(sorted(theme)) for theme in module.THEMES.values()}
         check("every theme gives every colour the interface asks for", len(roles) == 1,
               f"{len(module.THEMES)} themes, {len(roles.pop())} colours each" if len(roles) == 1 else
@@ -219,7 +327,7 @@ def main():
             app.on_tab_changed()
             root.update()
             shoot("light-1-screensaver.png")
-            app.tabs.select(TABS.index("Appearance"))  # the pick list, in every theme, so they can be compared
+            app.tabs.select(TABS.index("Taskbar & looks"))  # the pick list, in every theme, so they can be compared
             for key in module.THEME_ORDER:
                 app.theme_var.set(app._theme_label(key))
                 app.apply_theme()
@@ -376,6 +484,19 @@ def main():
         app.on_scale()
         root.update()
         tall = app.root.winfo_height()
+        # the same doors at the biggest text size: a row that fits at 100% is not automatically a row that fits at
+        # 140%, and that clipping only ever shows up once somebody turns the words up
+        big = []
+        for index, name in enumerate(names):
+            app.tabs.select(index)
+            app.on_tab_changed()
+            root.update()
+            fold, tight, rows = layout_checks(app, root)
+            big += fold + tight + rows
+        check("nothing is squeezed at Text size 140%", not big, ", ".join(big[:3]))
+        app.tabs.select(0)
+        app.on_tab_changed()
+        root.update()
         if not quick:
             shoot("text-140.png")
         app.scale_slider.set(100)
