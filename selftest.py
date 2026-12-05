@@ -17,11 +17,15 @@ import ctypes
 import importlib.util
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
+import zipfile
 from ctypes import wintypes
 from pathlib import Path
 
@@ -148,7 +152,7 @@ def prepare():
     module.set_windows_screensaver = lambda *a, **k: None  # must not touch your Windows screensaver setting
     module.set_taskbar_hidden = lambda *a, **k: None  # must not switch your taskbar's auto-hide for real
     settings = dict(module.DEFAULTS)
-    settings.update({"enabled": False, "update_check_startup": False, "sleep_enabled": False, "ui_scale": 100})
+    settings.update({"enabled": False, "update_check": False, "sleep_enabled": False, "ui_scale": 100})
     (WORK / "settings.json").write_text(json.dumps(settings), encoding="utf-8")  # load_settings keeps the copy
     return module
 
@@ -176,10 +180,19 @@ def layout_checks(app, root):
     control = tk.Label(root, text="")
     root.update_idletasks()
     wrapped, too_wide, folded = [], [], []
+
+    def alive(*widgets):
+        """A card or a label that has since been thrown away. The app rebuilds a few of them - the restore picker,
+        the wallpaper list - and the lists this measures keep the old entries, which report nothing."""
+        try:
+            return all(widget.winfo_exists() for widget in widgets)
+        except tk.TclError:
+            return False
+
     for box, heading in app._cards:
         column = box.master
-        if column.winfo_width() <= 4:  # a page that is not showing has no real widths to compare against
-            continue
+        if not alive(box, heading, column) or column.winfo_width() <= 4:
+            continue  # gone, or a page that is not showing and so has no real widths to compare against
         if box.winfo_reqwidth() > column.winfo_width() + 2:
             too_wide.append(f"{str(heading.cget('text')) if heading else 'an untitled card'} wants "
                             f"{box.winfo_reqwidth()}px, the column gives {column.winfo_width()}px")
@@ -189,6 +202,8 @@ def layout_checks(app, root):
             if heading.winfo_reqheight() > control.winfo_reqheight() + 2:
                 wrapped.append(str(heading.cget("text")))
     for widget, _frame, _wide, _inset in app._wraps:  # a label holding a table lines its columns up with spaces
+        if not alive(widget):
+            continue
         text = str(widget.cget("text"))
         if "\n" not in text or not widget.winfo_ismapped():
             continue
@@ -198,6 +213,350 @@ def layout_checks(app, root):
             folded.append(f"{text.splitlines()[0]!r} and its {text.count(chr(10)) + 1} rows")
     control.destroy()
     return wrapped, too_wide, folded
+
+
+def update_checks(app, module, root):
+    """The updater, with nothing real about it: no GitHub, no download, no script run, none of your settings.
+
+    The version numbers are fake on purpose. What these doors test is what the app does with an answer from GitHub,
+    and more importantly what it refuses to do without one."""
+    def blocked_upload(*_args, **_kwargs):
+        raise AssertionError("a test tried to reach the internet")
+
+    urllib.request.urlopen = blocked_upload  # nothing in this file has any business asking the internet
+
+    read_latest = module.github_latest  # the reading of GitHub's reply, kept for the one door that tests it
+
+    release = {"version": "9.9.9", "notes": "### Added\r\n\r\n- A door that opens when you ask it.\r\n",
+               "date": "2026-12-05", "page": "https://example.invalid/release",
+               "file": {"name": "OLED-Screensaver-9.9.9-windows-x64.zip", "url": "https://example.invalid/f.zip",
+                        "size": 20971520, "sha256": "ab" * 32}}
+    kept = {key: app.s.get(key) for key in ("update_check", "update_seen", "update_skipped", "update_last",
+                                            "update_pending")}
+    asked, said, downloaded = [], [], []
+    errors = module.ERROR_COUNT  # the refusals below are errors on purpose, and the log keeps them
+
+    def fake_latest(*_args, **_kwargs):
+        asked.append("ask")
+        return json.loads(json.dumps(release))  # a copy: nothing can quietly change the test's own words
+
+    def no_download(*_args, **_kwargs):
+        downloaded.append("download")
+        raise AssertionError("a test tried to download something")
+
+    module.github_latest = fake_latest  # from here on, 'asking GitHub' means asking this function
+    app.notify_update = lambda found: said.append(found["version"])
+    real_download, module.download_file = module.download_file, no_download
+    real_whats_new = app.show_whats_new
+
+    def pump(seconds=4.0):
+        """Answer after the window has been given a chance to stay alive: the asking happens in a thread, and the
+        answer is only read by the main loop, which is exactly the thing worth testing."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            root.update()
+            app.poll_background()
+            if not app._update_result and not app._update_busy:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def card_lines():
+        return f"{app.update_note.cget('text')} | {app.update_detail.cget('text')}"
+
+    try:
+        app.s.update({"update_check": True, "update_seen": "", "update_skipped": "", "update_last": 0,
+                      "update_pending": None})
+        app._release, app._update_error, app._update_busy, app._update_done = None, "", "", ""
+        app.refresh_update_card()
+        check("the card says what is true before anything has been asked", "newest version" in card_lines().lower()
+              or "not asked" in card_lines().lower(), card_lines())
+
+        busy = []
+        real_ask = app._update_worker
+
+        def slow_worker(manual):  # hold the answer back long enough to see whether the window is waiting
+            time.sleep(0.35)
+            real_ask(manual)
+
+        app._update_worker = slow_worker
+        app.check_updates(manual=True)
+        busy.append(app._update_busy)
+        check("pressing Check now does not sit there waiting for the internet", bool(busy[0]) and root.winfo_exists(),
+              busy[0])
+        check("and the card says which step it is on while it asks", "GitHub" in app.update_note.cget("text"),
+              app.update_note.cget("text"))
+        ok_pump = pump()
+        app._update_worker = real_ask
+        check("the answer arrives through the main loop, not from the thread", ok_pump and asked == ["ask"],
+              f"asked {asked}")
+        check("a newer version is said on the card, with the size and the file",
+              "9.9.9" in app.update_note.cget("text") and "20.0 MB" in app.update_detail.cget("text")
+              and "windows-x64" in app.update_detail.cget("text"), card_lines())
+        check("the day it asked is kept, so it does not ask again for a day", int(app.s["update_last"] or 0) > 0)
+        check("nothing is downloaded by looking", not downloaded, str(downloaded))
+
+        app.s["update_seen"] = ""
+        app._release = None
+        app.check_updates(manual=False)
+        pump()
+        check("a version it has not mentioned is mentioned out loud", said == ["9.9.9"], str(said))
+        app._release = None
+        app.check_updates(manual=False)
+        pump()
+        check("the same version is not mentioned twice", said == ["9.9.9"], str(said))
+
+        tray, app.tray = app.tray, None  # a PC with no tray icon: the window is the only way of saying anything
+        app._release = json.loads(json.dumps(release))
+        app.s["update_seen"] = ""
+        said.clear()
+        tops_before = len([w for w in root.winfo_children() if w.winfo_class() == "Toplevel"])
+        app.update_found(app._release, manual=False)
+        root.update()
+        opened = len([w for w in root.winfo_children() if w.winfo_class() == "Toplevel"]) - tops_before
+        for extra in [w for w in root.winfo_children() if w.winfo_class() == "Toplevel"]:
+            extra.destroy()
+        app.tray = tray
+        check("without a tray icon to notify anybody, it says so in a window instead",
+              opened == 1 and not said, f"{opened} window(s), {said}")
+
+        check("installing is refused where there is no program folder to replace, and says why",
+              app.install_btn.instate(["disabled"]) and "source" in app.update_detail.cget("text"),
+              app.update_detail.cget("text"))
+        release["file"]["sha256"] = ""  # GitHub published the file without a digest
+        app._release = json.loads(json.dumps(release))
+        app.refresh_update_card()
+        check("a file with no checksum to check it against is never installed",
+              "checksum" in app.install_block() and app.install_btn.instate(["disabled"]), app.install_block())
+        release["file"]["sha256"] = "ab" * 32
+
+        app._release = json.loads(json.dumps(release))
+        app.show_whats_new()  # the real window, so the buttons it offers are the ones a person gets
+        root.update()
+        tops = [w for w in root.winfo_children() if w.winfo_class() == "Toplevel"]
+
+        def inside(widget, class_name):
+            found = [child for child in widget.winfo_children() if child.winfo_class() == class_name]
+            for child in widget.winfo_children():
+                found += inside(child, class_name)
+            return found
+
+        words = "".join(box.get("1.0", "end") for box in inside(tops[-1], "Text")) if tops else ""
+        pressed = [str(b.cget("text")) for b in inside(tops[-1], "TButton")] if tops else []
+        title = tops[-1].title() if tops else ""
+        check("What's new shows the notes written for that release, not just a number",
+              bool(tops) and "A door that opens" in words and "9.9.9" in title, f"{title}: {words[:60]!r}")
+        check("and it offers to leave this alone as well as to install",
+              "Skip this version" in pressed and "Not now" in pressed and "Download and install" not in pressed,
+              ", ".join(pressed))
+        next(b for b in inside(tops[-1], "TButton") if str(b.cget("text")) == "Skip this version").invoke()
+        root.update()
+        check("'Skip this version' is kept, and silences the card",
+              app.s["update_skipped"] == "9.9.9" and app._release is None and not tops[-1].winfo_exists(),
+              str(app.s["update_skipped"]))
+        said.clear()
+        app._release = None
+        app.check_updates(manual=False)
+        pump()
+        check("a version you asked not to be told about is not offered again",
+              app._release is None and not said, f"release={bool(app._release)}, said={said}")
+
+        # the handover script: it runs once the app is gone, so its one job is to lose nothing
+        script = module.handover_script(Path("C:/x/_update.bat"), r"C:\x\OLED Screensaver", r"C:\x\_update_program",
+                                        r"C:\x\_update_old", "OLED Screensaver.exe", 4321, Path("C:/x/log.txt"))
+        deletes = re.findall(r"(?:rd|del) /s? ?/q \"([^\"]+)\"", script)
+        check("the script that finishes an update deletes nothing but the old files and itself",
+              set(deletes) <= {"%OLD%", "%~f0"}, ", ".join(sorted(set(deletes))))
+        check("the script waits until this app has really closed before it touches the folder",
+              "tasklist" in script and script.index("tasklist") < script.index("move /y"))
+        check("the swap is moves, not copies, so the program is never half-installed",
+              script.count("move /y") == 3, f"{script.count('move /y')} moves")
+        check("the old version comes back if the new files will not move in",
+              "the old ones back" in script and script.index("the old ones back") < script.index(":restored"),
+              script.splitlines()[17] if len(script.splitlines()) > 17 else "")
+        check("the script writes what it did somewhere the app cannot be blamed for",
+              'set "LOG=' in script and script.count("%LOG%") >= 6, f"{script.count('%LOG%')} mentions of the log")
+
+        # and the script is then run for real, in a folder of its own, with the one line that would start the
+        # program commented out: a swap that does not happen is the bug worth catching here
+        swap = WORK / "swap"
+        shutil.rmtree(swap, ignore_errors=True)
+        (swap / "program").mkdir(parents=True)
+        (swap / "program" / "old-file.txt").write_text("the version you had", encoding="utf-8")
+        (swap / "_update_program").mkdir()
+        (swap / "_update_program" / "new-file.txt").write_text("the version you are getting", encoding="utf-8")
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])  # a process id that will certainly be finished
+        gone.wait()
+        log_path = swap / "update-log.txt"
+        text = module.handover_script(swap / "_update.bat", swap / "program", swap / "_update_program",
+                                      swap / "_update_old", "OLED Screensaver.exe", gone.pid, log_path)
+        (swap / "_update.bat").write_text(text.replace('start ""', 'rem start ""'), encoding="utf-8", newline="\r\n")
+        ran = subprocess.run(["cmd", "/c", str(swap / "_update.bat")], timeout=90,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        check("the handover script really moves the new files into the program's folder",
+              (swap / "program" / "new-file.txt").exists() and not (swap / "program" / "old-file.txt").exists()
+              and not (swap / "_update_program").exists() and not (swap / "_update.bat").exists()
+              and "done" in (log_path.read_text(encoding="utf-8") if log_path.exists() else ""),
+              f"exit {ran.returncode} (a script that deletes itself leaves cmd with nothing to report, so the log "
+              f"is the proof), last line {log_path.read_text(encoding='utf-8').splitlines()[-1]!r}"
+              if log_path.exists() else "no log at all")
+
+        shutil.rmtree(swap, ignore_errors=True)  # now the same thing with nothing to move in
+        (swap / "program").mkdir(parents=True)
+        (swap / "program" / "old-file.txt").write_text("the version you had", encoding="utf-8")
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        (swap / "_update.bat").write_text(text.replace('start ""', 'rem start ""'), encoding="utf-8", newline="\r\n")
+        failed = subprocess.run(["cmd", "/c", str(swap / "_update.bat")], timeout=90,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        check("and when the new files will not move in, the old ones are still there afterwards",
+              failed.returncode == 1 and (swap / "program" / "old-file.txt").exists()
+              and (swap / "_update.bat").exists()  # left behind on purpose: a failure needs something to read
+              and "the old ones back" in (log_path.read_text(encoding="utf-8") if log_path.exists() else ""),
+              f"exit {failed.returncode}, "
+              + (str(log_path.read_text(encoding="utf-8").splitlines()[-1]) if log_path.exists() else "no log"))
+
+        # the worker that does the downloading, with a fake program folder of its own: the point is to watch it
+        # refuse, and to watch what it leaves behind when it agrees
+        fake = WORK / "installed"
+        shutil.rmtree(fake, ignore_errors=True)
+        (fake / "OLED Screensaver").mkdir(parents=True)
+        exe_name = Path(sys.executable).name
+        (fake / "OLED Screensaver" / exe_name).write_text("the version you had", encoding="utf-8")
+        zip_path = WORK / "honest.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:  # a real zip, so its digest can be worked out for real
+            archive.writestr(f"OLED Screensaver/{exe_name}", "the version you are getting")
+        good_digest = module.sha256_of(zip_path)
+
+        def wrong_bytes(url, dest, progress=None, **_kwargs):
+            Path(dest).write_bytes(b"the wrong bytes for the digest that release claims")
+
+        def right_bytes(url, dest, progress=None, **_kwargs):
+            shutil.copyfile(zip_path, dest)
+
+        real_target, real_popen, real_quit = module.update_target, subprocess.Popen, app.quit
+        popped, quit_called = [], []
+        try:
+            module.update_target = lambda: (fake / "OLED Screensaver", "")
+            subprocess.Popen = lambda *a, **k: popped.append(a)
+            app.quit = lambda: quit_called.append("close")
+            release["file"]["sha256"] = "cd" * 32  # a digest the download will not match
+            module.download_file = wrong_bytes
+            app._install_result = None
+            app._install_worker(json.loads(json.dumps(release)))
+            refused = str(app._install_result)
+            check("a download whose SHA-256 is not the one published for that file is never installed",
+                  "SHA-256" in refused and not popped and not (fake / "_update.bat").exists()
+                  and (fake / "OLED Screensaver" / exe_name).exists(), refused)
+
+            release["file"]["sha256"] = good_digest
+            module.download_file = right_bytes
+            app._install_result = None
+            app._install_worker(json.loads(json.dumps(release)))
+            settle(root)  # the app closes itself through a queued callback, so the queue has to run to see that it did
+            check("a download that is the file it claims to be is checked, unpacked, handed over, and then the app "
+                  "closes",
+                  popped and quit_called and (fake / "_update_program" / exe_name).exists()
+                  and (fake / "_update.bat").exists() and bool(app.s.get("update_pending")),
+                  refused if app._install_result else f"{len(popped)} thing started")
+
+            empty = WORK / "no-program.zip"  # a zip that is a valid zip and contains no program
+            with zipfile.ZipFile(empty, "w") as archive:
+                archive.writestr("OLED Screensaver/readme.txt", "nothing to run here")
+            release["file"]["sha256"] = module.sha256_of(empty)
+            module.download_file = lambda url, dest, progress=None, **_k: shutil.copyfile(empty, dest)
+            app._install_result = None
+            popped.clear()
+            quit_called.clear()
+            app._install_worker(json.loads(json.dumps(release)))
+            check("and a zip with no program in it is refused before anything is handed over",
+                  not popped and not quit_called and "is not the program" in str(app._install_result),
+                  str(app._install_result))
+
+            # a refusal is only worth having if it reaches the screen, and stops being said once it is stale
+            app.s["update_pending"] = None  # the handover above is over - the next start would have believed it
+            app.poll_background()  # the app's own way of turning that answer into words on the card
+            note, detail = str(app.update_note.cget("text")), str(app.update_detail.cget("text"))
+            check("a refused install is said on the card, with the reason it was refused",
+                  "did not finish" in note and "is not the program" in detail, f"{note} | {detail}")
+            app.check_updates(manual=True)
+            pump()  # the asking and the answering go the whole way round, so nothing is left half-done below
+            check("and asking again takes a stale failure off the card",
+                  app._install_error == "" and "You have" in str(app.update_note.cget("text")),
+                  str(app.update_note.cget("text")))
+        finally:
+            subprocess.Popen, module.update_target, app.quit = real_popen, real_target, real_quit
+
+        # GitHub's reply, read off a canned one: the shape of it is not something to discover on someone's PC
+        body = json.dumps({"tag_name": "v9.9.9", "name": "9.9.9", "body": "### Added\n\n- A door.",
+                           "html_url": "https://example.invalid/release", "published_at": "2026-12-05T10:00:00Z",
+                           "assets": [{"name": "OLED-Screensaver-9.9.9-source-code.zip", "size": 100,
+                                       "browser_download_url": "https://example.invalid/source.zip"},
+                                      {"name": "OLED-Screensaver-9.9.9-windows-x64.zip", "size": 20971520,
+                                       "browser_download_url": "https://example.invalid/f.zip",
+                                       "digest": "SHA256:" + "AB" * 32}]}).encode()
+
+        class Reply:
+            headers = {"Content-Length": str(len(body))}
+
+            def read(self, _limit=0):
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        urllib.request.urlopen = lambda *a, **k: Reply()
+        try:
+            read = read_latest()  # the app's own reading of a reply, with only the internet replaced
+        finally:
+            urllib.request.urlopen = blocked_upload
+        check("GitHub's reply is read as a version, its notes, its date and its Windows file",
+              read["version"] == "9.9.9" and "A door." in read["notes"] and read["date"] == "2026-12-05"
+              and read["file"]["name"].endswith("windows-x64.zip"), json.dumps(read["file"]))
+        check("the checksum GitHub publishes for that file is picked up from the reply",
+              read["file"]["sha256"] == "ab" * 32, read["file"]["sha256"][:16])
+        check("the source zip is never the file chosen to install", "source" not in read["file"]["name"],
+              read["file"]["name"])
+        check("a release's markdown is written out as words to read, not symbols",
+              module.release_notes("## Fixes\r\n\r\n- one\r\n* two\r\n<!-- hidden -->\r\n\r\n\r\n\r\n- three")
+              .splitlines() == ["Fixes", "", "• one", "• two", "", "• three"],
+              repr(module.release_notes("## Fixes\n\n- one")))
+
+        # the end of a handover: believed only when the version that is running is the one that was promised
+        app.s["update_pending"] = {"from": "1.0.0", "to": "9.9.9", "when": "2026-12-05 10:00"}
+        app._update_done = ""
+        app.finish_pending_update()
+        check("an update that left the same version running is not called a success",
+              "did not take" in app._update_done and app.s["update_pending"] is not None, app._update_done)
+        app.s["update_pending"] = {"from": "1.0.0", "to": module.APP_VERSION, "when": "2026-12-05 10:00"}
+        app._update_done = ""
+        app.finish_pending_update()
+        check("the version actually running is what ends the story",
+              "this is that version" in app._update_done and app.s["update_pending"] is None, app._update_done)
+    finally:
+        app.s.update(kept)
+        app._release, app._update_busy, app._update_error, app._update_done = None, "", "", ""
+        app._install_result, app._install_error = None, ""
+        module.ERROR_COUNT = errors  # the refusals above are errors on purpose, and the log keeps them
+        for shadow in ("notify_update", "quit", "show_whats_new"):
+            try:
+                delattr(app, shadow)  # the app's own methods again, not the test's
+            except AttributeError:
+                pass
+        module.download_file = real_download
+        app.refresh_update_card()
+        urllib.request.urlopen = blocked_upload  # and still nothing to reach
+
+
+def settle(root, rounds=3):
+    """Let Tk finish laying out before measuring any of it. A page only learns its new width a moment after the
+    window changes size, so measuring straight away finds the numbers from the size it used to have."""
+    for _ in range(rounds):
+        root.update()
+        root.update_idletasks()
 
 
 def main():
@@ -222,7 +581,7 @@ def main():
         for index, name in enumerate(names):
             app.tabs.select(index)
             app.on_tab_changed()
-            root.update()
+            settle(root)  # a page only has real widths to measure once the layout has caught up
             fold, tight, rows = layout_checks(app, root)  # only the page showing now has real widths to measure
             wrapped, squeezed, folded = wrapped + fold, squeezed + tight, folded + rows
             filled = widgets_in_page(app)
@@ -480,9 +839,11 @@ def main():
                   asked == [not was] and bool(app.taskbar.get()) == was,
                   f"asked for {'hiding' if not was else 'showing'}, Windows still says {app.taskbar.get()}")
 
+        update_checks(app, module, root)  # the updater, with a fake release and no internet
+
         app.scale_slider.set(140)
         app.on_scale()
-        root.update()
+        settle(root)
         tall = app.root.winfo_height()
         # the same doors at the biggest text size: a row that fits at 100% is not automatically a row that fits at
         # 140%, and that clipping only ever shows up once somebody turns the words up
@@ -490,18 +851,18 @@ def main():
         for index, name in enumerate(names):
             app.tabs.select(index)
             app.on_tab_changed()
-            root.update()
+            settle(root)  # the window has just been resized by the text size, and the page follows a moment later
             fold, tight, rows = layout_checks(app, root)
             big += fold + tight + rows
         check("nothing is squeezed at Text size 140%", not big, ", ".join(big[:3]))
         app.tabs.select(0)
         app.on_tab_changed()
-        root.update()
+        settle(root)
         if not quick:
             shoot("text-140.png")
         app.scale_slider.set(100)
         app.on_scale()
-        root.update()
+        settle(root)
         check("Text size 140% grows the window, and 100% fits back", tall > high and app.scale == 1.0,
               f"140% was {tall}px tall, now scale {app.scale}")
 
@@ -556,7 +917,7 @@ def main():
               all(f"Display {d.get('number')}" in module.panel_summary(app._displays, app.s) for d in app._displays),
               module.panel_summary(app._displays, app.s)[:60])
         if app._displays:
-            check("the Display tab says what it read from the screen you picked",
+            check("the Screens tab says what it read from the screen you picked",
                   "What this app reads in" in app.panel_note.cget("text"), app.panel_note.cget("text")[:50])
         app.refresh_details()
         details = app.details_text.get("1.0", "end")

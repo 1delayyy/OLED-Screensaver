@@ -6,6 +6,7 @@ Goes black after N minutes of no mouse/keyboard input, restores on activity.
 Closing the window hides it (to the tray if available, else the taskbar); use Quit to exit.
 """
 import ctypes
+import hashlib
 import json
 import locale
 import os
@@ -21,6 +22,7 @@ import tkinter as tk
 import traceback
 import webbrowser
 import winreg
+import zipfile
 import zlib
 from ctypes import wintypes
 from pathlib import Path
@@ -34,7 +36,7 @@ except Exception:
     pystray = Image = ImageDraw = None  # no tray icon, and make_tray_image knows not to try drawing one
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -68,7 +70,10 @@ DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "fade_enabled": False, "fade_seconds": 3, "call_pause": True,
             "schedule_enabled": False, "schedule_mode": "different", "schedule_start": "22:00",
             "schedule_end": "07:00", "schedule_minutes": 5, "black_all_screens": False,
-            "update_url": "", "update_check_startup": False,
+            # updates: 'seen' is the newest version already mentioned, 'skipped' one you asked not to be told
+            # about again, 'pending' is the update handed over to Windows to finish, waiting to be believed
+            "update_check": True, "update_seen": "", "update_skipped": "", "update_last": 0,
+            "update_pending": None,
             "watch_wallpaper": True,
             "panel_type": "auto",  # from older versions: one panel answer used for every screen
             "display_model": "", "display_model_target": "",
@@ -1467,21 +1472,191 @@ def parse_version(text):
     return tuple(int(n) for n in numbers[:4]) or None
 
 
-def fetch_update_info(url, timeout=6):
-    """Read the latest version from a web address. The page can be JSON like {"version": "1.2.0", "url": "..."}
-    or just a version number. Returns (version_text, download_link)."""
-    if not str(url).lower().startswith(("http://", "https://")):
-        raise ValueError("the address must start with http:// or https://")
+RELEASES_URL = "https://api.github.com/repos/1delayyy/OLED-Screensaver/releases/latest"
+DAILY = 86400  # how long to leave between asking GitHub again
+
+
+def github_latest(url=RELEASES_URL, timeout=8):
+    """Ask GitHub which release is the newest, and what it says about it: {'version', 'notes', 'date', 'page',
+    'file': {'name', 'url', 'size', 'sha256'} or None}.
+
+    GitHub has no way of telling an app anything, so the app asks - once when it starts and then about once a day.
+    The release's own notes come back in the same reply, which is what lets the app show you what is new rather
+    than just a number: the notes on the GitHub release are written out of CHANGELOG.md when a version is
+    published, so the two of them say the same thing."""
     import urllib.request
-    with urllib.request.urlopen(url, timeout=timeout) as response:
-        body = response.read(20000).decode("utf-8", errors="replace").strip()
+    request = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME} {APP_VERSION}",
+                                                   "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = json.loads(response.read(600000).decode("utf-8", errors="replace"))
+    if not isinstance(data, dict):
+        raise ValueError("that address gave something which is not a release")
+    return {"version": str(data.get("tag_name") or data.get("name") or "").strip().lstrip("vV"),
+            "notes": str(data.get("body") or ""),
+            "date": str(data.get("published_at") or "")[:10],
+            "page": str(data.get("html_url") or ""),
+            "file": pick_windows_zip(data.get("assets") or [])}
+
+
+def pick_windows_zip(assets):
+    """The zip of the program for Windows out of a release's files - deliberately not the source zip, which has no
+    .exe in it to run. Returns {'name', 'url', 'size', 'sha256'}; sha256 is empty when GitHub publishes no digest.
+    """
+    for must_say_windows in (True, False):  # prefer a file that says which system it is for, then take any program zip
+        for asset in assets:
+            name = str(asset.get("name") or "").lower()
+            if not name.endswith(".zip") or "source" in name:
+                continue
+            if must_say_windows and "windows" not in name:
+                continue
+            digest = str(asset.get("digest") or "")  # GitHub writes this as "sha256:<hex>"
+            return {"name": str(asset.get("name") or ""),
+                    "url": str(asset.get("browser_download_url") or ""),
+                    "size": int(asset.get("size") or 0),
+                    "sha256": digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else ""}
+    return None
+
+
+def sha256_of(path, block=1 << 20):
+    """The SHA-256 of a file, in lower-case hex."""
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(block), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def download_file(url, dest, progress=None, timeout=30, block=1 << 16):
+    """Fetch 'url' into 'dest', saying now and then how far it has got. Writes to a name of its own so a half
+    download is never mistaken for a finished one, and refuses to pretend success: a short file is an error."""
+    import urllib.request
+    request = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME} {APP_VERSION}"})
+    dest = Path(dest)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        said = -1
+        with dest.open("wb") as handle:
+            while True:
+                chunk = response.read(block)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                done += len(chunk)
+                if progress and total:
+                    percent = int(done * 100 / total)
+                    if percent // 10 != said:
+                        said = percent // 10
+                        progress(f"Downloading... {percent}%")
+    if total and done < total:
+        raise ValueError(f"the download stopped after {done} of {total} bytes")
+    return done
+
+
+def release_notes(body):
+    """A GitHub release's notes, without the markdown punctuation: headings lose their hashes, bullets become dots,
+    blank lines are kept to one. The words are the changelog's own, so this only makes them plain to read."""
+    out = []
+    for line in str(body or "").replace("\r", "").split("\n"):
+        text = line.strip()
+        if text.startswith(("<!--", "![", "[![")):  # comments and pictures, which this box cannot show
+            continue
+        while text.startswith("#"):
+            text = text.lstrip("#").strip()
+        if text[:2] in ("* ", "- ") or text[:3] == "-  ":
+            text = "\u2022 " + text[2:].strip()
+        out.append(text)
+    text = "\n".join(out)
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
+    return text.strip()
+
+
+def unpack_zip(zip_path, into):
+    """Unpack a release zip into 'into' and return the folder that holds the program. The zips are built with one
+    folder at the top ('OLED Screensaver/...'), so that folder is the answer; if that ever changes, the folder it
+    was unpacked into is."""
+    into.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as archive:
+        names = [name for name in archive.namelist() if name.strip()]
+        archive.extractall(into)
+    tops = {name.split("/")[0] for name in names if "/" in name}
+    if len(tops) == 1:
+        only = into / tops.pop()
+        if only.is_dir():
+            return only
+    return into
+
+
+def update_target():
+    """(folder, why-not): the program folder an update would replace, or None with the reason there isn't one.
+    Running from source means there is no program folder to replace, and a folder Windows will not let this app
+    write means the same thing - it can tell you about an update, but it cannot install it."""
+    if not FROZEN:
+        return None, "This copy is running from source, so there is no program folder here to replace."
+    folder = Path(sys.executable).resolve().parent
+    if not folder.is_dir():
+        return None, f"The program folder cannot be found ({folder})."
+    probe = folder / ".write_test"
     try:
-        data = json.loads(body)
-        if isinstance(data, dict):
-            return str(data.get("version", "")), str(data.get("url", ""))
-    except ValueError:
-        pass
-    return (body.splitlines()[0].strip() if body else ""), ""
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+    except OSError:
+        return None, f"There is no permission to write in {folder}. Reinstall where you own the folder."
+    return folder, ""
+
+
+def handover_script(bat, folder, incoming, aside, exe, pid, log_path):
+    """The small .bat that finishes an update once this app has closed, as text. The app writes it, runs it
+    detached, and closes - and from that moment this is all that happens, so it is kept dull and readable:
+    wait for this process to be gone, move the old folder aside, move the new one into its place, start the
+    program again, then delete the old folder and itself. Nothing else.
+
+    If the new files will not move in, the old ones are put back and started again: a failed update must leave you
+    with the program you had, not with a folder that does not exist. Every step is written to 'log_path', because
+    by then the app is gone and cannot explain a failure to anybody - a swap that went wrong is otherwise invisible.
+    """
+    return f'''@echo off
+rem {APP_NAME} update - run by Windows after the app has closed. Safe to delete by hand.
+setlocal enableextensions
+set "PID={pid}"
+set "FOLDER={folder}"
+set "NEW={incoming}"
+set "OLD={aside}"
+set "EXE={exe}"
+set "LOG={log_path}"
+
+echo waiting for the app to close >> "%LOG%"
+:waitexit
+tasklist /fi "PID eq %PID%" /nh >nul 2>&1 | find "%PID%" >nul
+if not errorlevel 1 (
+  ping -n 2 127.0.0.1 >nul
+  goto waitexit
+)
+
+if exist "%OLD%" rd /s /q "%OLD%"
+echo moving the old files aside >> "%LOG%"
+if exist "%FOLDER%" move /y "%FOLDER%" "%OLD%" >> "%LOG%" 2>&1
+if exist "%FOLDER%" echo failed: the old folder would not move, so nothing else was touched >> "%LOG%" & exit /b 1
+echo putting the new files in place >> "%LOG%"
+move /y "%NEW%" "%FOLDER%" >> "%LOG%" 2>&1
+if exist "%FOLDER%" goto restored
+echo failed: the new files would not move - putting the old ones back >> "%LOG%"
+move /y "%OLD%" "%FOLDER%" >> "%LOG%" 2>&1
+start "" "%FOLDER%\\%EXE%"
+echo the old version was started again >> "%LOG%"
+exit /b 1
+
+:restored
+echo starting the app again >> "%LOG%"
+start "" "%FOLDER%\\%EXE%"
+rd /s /q "%OLD%"
+echo done >> "%LOG%"
+rem this is the last line: cmd reads a script as it runs it, so the run is over the moment this deletes itself and
+rem the exit code is whatever cmd makes of that - which is why every step above is written to the log instead
+cd /
+del /q "%~f0"
+'''
 
 
 def running_exe_names():
@@ -2604,7 +2779,14 @@ class App:
         self._fade_start = 0.0
         self._cap_time = -1e9
         self._cap_app = None           # app currently using the microphone or camera
-        self._update_result = None     # (message, link, version, manual) from the background update check
+        self._update_result = None     # (release or None, why-not, manual) from the background ask to GitHub
+        self._install_result = None    # what went wrong while downloading, if anything
+        self._install_error = ""       # that, as far as the card is concerned
+        self._update_done = ""         # the last handover, judged by the version actually running
+        self._update_toasted = False   # that line has already been said out loud
+        self._release = None           # the newer release we are telling the person about, or None
+        self._update_busy = ""         # the step of a check or install that is happening right now
+        self._update_error = ""        # why the last ask to GitHub failed
         self._health = ["Health check not run yet - press 'Run health check'."]
         self._health_done = False
         self._health_running = False
@@ -2643,9 +2825,11 @@ class App:
         if start_minimized:
             self.hide_window()
         log(f"{APP_NAME} {APP_VERSION} started (Wallpaper Engine: {self.we_dir})")
-        self.run_health_check()
-        if self.s["update_check_startup"] and self.s["update_url"]:
-            self.check_updates(manual=False)
+        self.finish_pending_update()  # did the version the last handover promised actually start? said before the
+        self.run_health_check()       # health check reads it, because that is where a failed swap belongs
+        self.refresh_update_card()
+        if self.s["update_check"]:  # later, so the window is up before anything asks the internet a question
+            self.root.after(12000, lambda: self.check_updates(manual=False))
         self.tick()
 
     def build_ui(self):
@@ -2988,19 +3172,28 @@ class App:
         self.button(row, "Reset to defaults", self.reset_settings).pack(side="left")
 
         card = self.card(app_tab, "Updates", column="wide")
-        self.label(card, "Address of a web page that lists the latest version:").pack(anchor="w")
-        self.update_url = tk.StringVar(value=self.s["update_url"])
-        url_entry = self.entry_for(card, self.update_url)
-        url_entry.pack(fill="x", pady=(4, 0))
-        url_entry.bind("<FocusOut>", lambda e: self.on_change())
-        url_entry.bind("<Return>", lambda e: self.on_change())
+        self.update_note = self.label(card, f"You have version {APP_VERSION}.")
+        self.update_note.pack(anchor="w")
+        self.update_detail = self.label(card, "", muted=True)
+        self.update_detail.pack(anchor="w", pady=(2, 0))
         row = self.row(card)
-        row.pack(anchor="w", pady=(8, 0))
-        self.button(row, "Check for updates", lambda: self.check_updates(manual=True)).pack(side="left")
-        self.update_startup = tk.BooleanVar(value=self.s["update_check_startup"])
-        self.check(row, "Check at startup", self.update_startup, self.on_change).pack(side="left", padx=8)
-        self.update_note = self.label(card, f"You have version {APP_VERSION}.", muted=True)
-        self.update_note.pack(anchor="w", pady=(6, 0))
+        row.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.button(row, "Check now", lambda: self.check_updates(manual=True)).pack(side="left")
+        self.whats_new_btn = self.button(row, "What's new", self.show_whats_new)
+        self.whats_new_btn.pack(side="left", padx=8)
+        self.install_btn = self.button(row, "Download and install", self.start_update, primary=True)
+        self.install_btn.pack(side="left")
+        self.update_on = tk.BooleanVar(value=self.s["update_check"])
+        self.check(card, "Ask once a day whether there is a newer version", self.update_on,
+                   self.on_change).pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.why(card, "GitHub cannot send anything to this app, so the app asks GitHub instead: when it starts, and "
+                       "then about once a day. What's new opens the notes written for that release, which are the "
+                       "same words as in the changelog.\n\n"
+                       "Installing downloads the zip, checks its SHA-256 against the one GitHub publishes for that "
+                       "file, and unpacks it beside the program. Then this app closes and hands the last step to a "
+                       "small script, which waits for it to close, moves the old folder aside, puts the new one in "
+                       "its place, starts the app again, and deletes the old folder and itself. Your settings live "
+                       "elsewhere (%APPDATA%) and are not touched.")
 
         # ----- Details page: added to the row of tabs only while a problem is being read -----
         card = self.card(self._details_page[1], "What this app can see",
@@ -3533,8 +3726,8 @@ class App:
                       schedule_enabled=self.sched_on.get(), schedule_mode=self._sched_mode_key(),
                       schedule_start=sched_start, schedule_end=sched_end,
                       schedule_minutes=self._int_from(self.sched_min, 1, 60, self.s["schedule_minutes"]),
-                      black_all_screens=self.all_var.get(), update_url=self.update_url.get().strip(),
-                      update_check_startup=self.update_startup.get(), watch_wallpaper=self.watch_var.get(),
+                      black_all_screens=self.all_var.get(), update_check=self.update_on.get(),
+                      watch_wallpaper=self.watch_var.get(),
                       display_model=self.display_model_var.get().strip()[:60],
                       display_models=self.typed_models(),
                       display_model_target=self._target_key(), black_screen=self.black_screen_var.get())
@@ -4236,8 +4429,7 @@ class App:
         self.tint.set(s["taskbar_opacity"])
         self.fade_var.set(s["taskbar_fade"])
         self.fade_level.set(s["taskbar_fade_level"])
-        self.update_url.set(s["update_url"])
-        self.update_startup.set(s["update_check_startup"])
+        self.update_on.set(s["update_check"])
         self.watch_var.set(s["watch_wallpaper"])
         # the 'its panel is' answer belongs to one screen, so refresh_display_choices() just below sets it
         self.black_screen_var.set(s["black_screen"])
@@ -4247,34 +4439,256 @@ class App:
         self.refit()
         self.refresh_name()
 
+    # ----- updates: ask GitHub, say what is new, and hand the swap over to Windows -----
     def check_updates(self, manual=True):
-        url = self.update_url.get().strip()
-        if not url:
-            if manual:
-                self.update_note.config(text="Type an update address first (a web page that lists the latest version).")
+        """Ask GitHub which version is newest, in a thread: the window must never wait on the internet."""
+        if self._update_busy:
             return
-        if manual:
-            self.update_note.config(text="Checking for updates...")
-        threading.Thread(target=self._update_worker, args=(url, manual), daemon=True).start()
+        self._update_error = ""
+        self._install_error = ""  # a fresh answer is a better story than last time's failed install
+        self._update_busy = "Asking GitHub which version is newest..."
+        self.refresh_update_card()
+        threading.Thread(target=self._update_worker, args=(manual,), daemon=True).start()
 
-    def _update_worker(self, url, manual):
-        link, version = "", ""
+    def _update_worker(self, manual):
         try:
-            version, link = fetch_update_info(url)
-            latest, current = parse_version(version), parse_version(APP_VERSION)
-            if latest is None:
-                message = "That address didn't give a version number."
-                link = ""
-            elif latest > current:
-                message = f"Version {version} is available (you have {APP_VERSION})." + (f" {link}" if link else "")
-            else:
-                message, link = f"You're up to date (version {APP_VERSION}).", ""
-            if link and not link.lower().startswith(("http://", "https://")):
-                link = ""
-        except Exception as e:
-            message, link = f"Couldn't check for updates: {e}", ""
-            log(f"update check failed: {e}")
-        self._update_result = (message, link, version, manual)
+            release = github_latest()
+            newer = (parse_version(release["version"]) or ()) > (parse_version(APP_VERSION) or ())
+            self._update_result = (release if newer else None, "", bool(manual))
+        except Exception as exc:  # no internet, a proxy, GitHub rate-limiting - the log gets the detail
+            log(f"asking GitHub about updates failed: {exc}")
+            self._update_result = (None, f"{type(exc).__name__}: {exc}", bool(manual))
+
+    def update_found(self, release, manual):
+        """What to do with an answer from GitHub. A newer version is mentioned out loud once per version and only
+        when the app looked on its own: pressing the button already gave the answer on the screen."""
+        if not release:
+            return
+        version = release["version"]
+        if self.s.get("update_skipped") == version:
+            return  # you said you did not want this one, so it is not offered as anything
+        self._release = release
+        new_to_us = self.s.get("update_seen") != version
+        self.s["update_seen"] = version
+        save_settings(self.s)
+        if new_to_us and not manual:
+            if self.tray:
+                self.notify_update(release)
+            else:  # no tray icon to notify anybody, so the window is the only way of saying it
+                self.show_whats_new()
+
+    def notify_update(self, release):
+        """A Windows notification, which is the only way to reach someone who is not looking at this window. The
+        tray draws it on its own thread, so this hands over plain words and touches no widget."""
+        if not self.tray:
+            return
+        try:
+            self.tray.notify(f"Version {release['version']} is available",
+                             f"{APP_NAME} - open the app and read What's new, or right-click this icon.")
+        except Exception:
+            log_error("the update notification")
+
+    def release_line(self, release):
+        """The quieter line under the headline: when it came out, how big it is, which file, and whether the file
+        can be believed."""
+        file = release.get("file") or {}
+        bits = []
+        if release.get("date"):
+            bits.append(f"released {release['date']}")
+        if file.get("size"):
+            bits.append(f"{file['size'] / 1048576:.1f} MB")
+        if file.get("name"):
+            bits.append(file["name"])
+        if not file.get("sha256"):
+            bits.append("GitHub publishes no checksum for that file, so this app will not install it")
+        return ", ".join(bits)
+
+    def install_block(self):
+        """Why the install button cannot be used, or an empty string when it can. Every reason here is a real one:
+        no newer version, nothing to download, nothing to check it against, or no folder this app may write."""
+        if not self._release:
+            return "There is nothing newer to install."
+        file = self._release.get("file") or {}
+        if not file.get("url"):
+            return "That release has no zip of the program to download."
+        if not file.get("sha256"):
+            return ("GitHub publishes no checksum for that file, so this app will not install something it cannot "
+                    "check.")
+        _folder, why_not = update_target()
+        return why_not
+
+    def update_state(self):
+        """The two lines the Updates card shows, from what the app knows - never from what it hoped."""
+        if self._update_busy:
+            return self._update_busy, ""
+        pending = self.s.get("update_pending") or {}
+        if pending:
+            return (f"{APP_NAME} {pending.get('to')} was handed over to Windows to install.",
+                    "This app closed to let the swap happen, so this window being open means either the new version "
+                    "is running now or the swap did not take - the line under the health check says which.")
+        if self._install_error:
+            return ("The update did not finish, and nothing was changed.", self._install_error)
+        if self._update_error:
+            top, bottom = "Could not ask GitHub about updates.", self._update_error
+        elif self._release:
+            blocked = self.install_block()
+            top = f"Version {self._release['version']} is available - you have {APP_VERSION}."
+            bottom = self.release_line(self._release) + ((" " + blocked) if blocked else "")
+        else:
+            asked = int(self.s.get("update_last") or 0)
+            top = f"You have the newest version, {APP_VERSION}."
+            bottom = (f"Asked GitHub {format_duration(max(0, time.time() - asked))} ago." if asked
+                      else "This copy has not asked GitHub yet.")
+        if self._update_done:  # the last handover, believed or not - said until the person has seen it
+            bottom = self._update_done + " " + bottom
+        return top, bottom
+
+    def refresh_update_card(self):
+        """Say on the card what the app knows: the headline, the honest detail, and whether the buttons can be used."""
+        top, bottom = self.update_state()
+        self.set_text(self.update_note, top)
+        self.set_text(self.update_detail, bottom)
+        blocked = self.install_block()
+        self.whats_new_btn.state(["!disabled"] if self._release else ["disabled"])
+        self.install_btn.state(["!disabled"] if not blocked else ["disabled"])
+
+    def start_update(self):
+        """Download, check, unpack, then close and let the script move the files. Asking once, and saying plainly
+        what is about to happen, is the least an app can do before replacing itself."""
+        blocked = self.install_block()
+        if blocked:
+            self.set_text(self.update_detail, blocked)
+            return
+        release, file = self._release, self._release["file"]
+        folder = update_target()[0]
+        if not messagebox.askyesno(
+                APP_NAME,
+                f"Install {APP_NAME} {release['version']} into\n\n  {folder}\n\n"
+                "What happens next: the zip is downloaded and its SHA-256 checked against the one GitHub publishes "
+                "for that file, then unpacked beside the program. Then this app closes and a small script waits for "
+                "it to close, moves the old folder aside, puts the new one in its place, starts the app again and "
+                "deletes the old folder and itself.\n\n"
+                f"The download is {file['size'] / 1048576:.1f} MB. Your settings are kept - they live in %APPDATA%, "
+                "not in the program folder.\n\nContinue?"):
+            return
+        self._update_busy = "Downloading..."
+        self.refresh_update_card()
+        threading.Thread(target=self._install_worker, args=(release,), daemon=True).start()
+
+    def _install_worker(self, release):
+        """Everything that can fail is done before the app closes, so a failure costs nothing more than the
+        download. Only once the new files are sitting there checked and complete does the app hand over."""
+        file = release["file"]
+        folder = update_target()[0]
+        parent = folder.parent
+        staging, aside, bat = parent / "_update_new", parent / "_update_old", parent / "_update.bat"
+        zip_path = parent / "_update_download.zip"
+        exe = Path(sys.executable).name
+        try:
+            self._update_busy = "Downloading..."
+            download_file(file["url"], zip_path, lambda text: setattr(self, "_update_busy", text))
+            self._update_busy = "Checking the download's SHA-256..."
+            if sha256_of(zip_path) != file["sha256"]:
+                raise ValueError("the downloaded file's SHA-256 is not the one GitHub publishes for it")
+            self._update_busy = "Unpacking it..."
+            shutil.rmtree(staging, ignore_errors=True)
+            program = unpack_zip(zip_path, staging)
+            if not (program / exe).exists():
+                raise ValueError(f"the zip does not contain {exe}, so it is not the program")
+            if program != staging:  # the zip had one folder at the top: the swap wants that folder to be the program
+                shutil.rmtree(parent / "_update_program", ignore_errors=True)  # anything left from a failed try
+                shutil.move(str(program), str(parent / "_update_program"))
+                shutil.rmtree(staging, ignore_errors=True)
+                staging = parent / "_update_program"
+            zip_path.unlink(missing_ok=True)
+            self._update_busy = "Handing the swap to Windows..."
+            bat.write_text(handover_script(bat, folder, staging, aside, exe, os.getpid(),
+                                           parent / "update-log.txt"), encoding="utf-8", newline="\r\n")
+            self.s["update_pending"] = {"from": APP_VERSION, "to": release["version"],
+                                        "when": time.strftime("%Y-%m-%d %H:%M")}
+            save_settings(self.s)  # the next start reads this and says whether the new version really arrived
+            log(f"handing over to {bat} to update {APP_VERSION} -> {release['version']}")
+            subprocess.Popen(["cmd", "/c", str(bat)], cwd=str(parent), close_fds=True,
+                             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            self.root.after(0, self.quit)  # the script is waiting for this process to be gone, and Tk may only
+            return  # be closed by the main thread - so this thread asks for the close and stops touching anything
+        except Exception as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            zip_path.unlink(missing_ok=True)
+            log_error("installing the update")
+            self._install_result = f"{type(exc).__name__}: {exc}"
+
+    def finish_pending_update(self):
+        """Believe an update only when the new version is the one actually running. The script cannot report to the
+        app, because by then the app is not running yet - so the app judges it at the next start instead."""
+        pending = self.s.get("update_pending")
+        if not pending:
+            return
+        got, wanted = parse_version(APP_VERSION), parse_version(str(pending.get("to", "")))
+        where = Path(sys.executable).resolve().parent if FROZEN else APP_DIR
+        leftovers = [where.parent / name for name in ("_update_new", "_update_program", "_update_old",
+                                                      "_update_download.zip", "_update.bat")]
+        log_file = where.parent / "update-log.txt"
+        if got and wanted and got >= wanted:
+            self._update_done = f"Updated from {pending.get('from')} to {APP_VERSION}, and this is that version."
+            log(self._update_done)
+            for path in leftovers:
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
+            log_file.unlink(missing_ok=True)
+            self.s["update_pending"] = None
+            save_settings(self.s)
+        else:
+            self._update_done = (f"The update to {pending.get('to')} did not take: this is still {APP_VERSION}."
+                                 + (f" {log_file} has what the script said." if log_file.exists()
+                                    else " Nothing was left behind to explain it."))
+            log_error(self._update_done)
+
+    def show_whats_new(self):
+        """The notes written for the newest release, in a window of their own. They come from GitHub, where they are
+        written out of the changelog when a version is published, so this says the same thing CHANGELOG.md does."""
+        release = self._release
+        if not release:
+            self.set_text(self.update_detail, "Nothing newer to describe - press Check now to ask GitHub again.")
+            return
+        t, version = self.theme, release["version"]
+        win = tk.Toplevel(self.root)
+        win.title(f"What's new in {APP_NAME} {version}")
+        win.geometry("640x540")
+        win.configure(bg=t["bg"])
+        set_titlebar_dark(win, bool(t["dark"]))
+        self.label(win, f"{APP_NAME} {version}", bold=True, size=13).pack(anchor="w", padx=18, pady=(16, 0))
+        self.label(win, f"You have {APP_VERSION}. " + (self.release_line(release) or ""),
+                   muted=True).pack(anchor="w", padx=18, pady=(2, 0))
+        box = self.text_box(win, "TkTextFont")
+        box.pack(fill="both", expand=True, padx=18, pady=(10, 6))
+        box.insert("1.0", release_notes(release.get("notes")))
+        box.configure(state="disabled")
+
+        def skip():
+            """Stop asking about this one version - a choice the person made, so it is kept and repeated."""
+            self.s["update_skipped"] = version
+            self.s["update_seen"] = version
+            save_settings(self.s)
+            self._release = None
+            win.destroy()
+            self.refresh_update_card()
+            self.refresh_tray(force=True)
+            self.toast(f"Not telling you about {version} again")
+
+        row = tk.Frame(win, bg=t["bg"])
+        row.pack(fill="x", padx=18, pady=(0, 14))
+        self.button(row, "Skip this version", skip).pack(side="left")
+        self.button(row, "Open the release page",
+                    lambda: webbrowser.open(release.get("page") or RELEASES_URL)).pack(side="left", padx=8)
+        self.button(row, "Not now", win.destroy).pack(side="right")
+        if not self.install_block():
+            self.button(row, "Download and install", lambda: (win.destroy(), self.start_update()),
+                        primary=True).pack(side="right", padx=8)
+        win.bind("<Escape>", lambda _event: win.destroy())
+        win.lift()
 
     def run_health_check(self):
         if self._health_running:
@@ -4351,6 +4765,17 @@ class App:
             add("FAIL", f"Can't write to the settings folder: {e}")
         add("OK" if ERROR_COUNT == 0 else "WARN", "No errors logged this session" if ERROR_COUNT == 0 else
             f"{ERROR_COUNT} error(s) logged this session - see the log below")
+        if self._update_done:
+            add("OK" if self._update_done.startswith("Updated") else "WARN", self._update_done)
+        pending = self.s.get("update_pending") or {}
+        if pending:  # a handover the app has not yet been able to believe
+            add("WARN", f"The update to {pending.get('to')} has not been confirmed: this copy is still {APP_VERSION}. "
+                        "Start the app from its usual folder and it will say whether the new version arrived")
+        folder, blocked = update_target()
+        if blocked:
+            add("OK" if not FROZEN else "WARN", f"Updates: {blocked}")
+        else:
+            add("OK", f"Updates can be installed here: {folder}")
         return lines
 
     def poll_background(self):
@@ -4361,12 +4786,27 @@ class App:
             if self.tabs.select() == str(self.details_tab):
                 self.refresh_details()
         if self._update_result:
-            message, link, version, manual = self._update_result
+            release, why_not, manual = self._update_result
             self._update_result = None
-            self.update_note.config(text=message)
-            if link and manual and messagebox.askyesno(APP_NAME, f"Version {version} is available.\n"
-                                                              "Open the download page?"):
-                webbrowser.open(link)
+            self._update_busy = ""
+            self.s["update_last"] = int(time.time())
+            self._update_error = why_not
+            self._release = None  # update_found is the one that decides whether it is worth showing
+            if release:
+                self.update_found(release, manual)
+            self.refresh_update_card()  # whatever the answer was, the card has to say that now
+        if self.s["update_check"] and not self._update_busy and \
+                time.time() - float(self.s.get("update_last") or 0) > DAILY:
+            self.check_updates(manual=False)  # 'once a day' means a day, not only at startup
+        if self._install_result:
+            self._update_busy = ""
+            self._install_error = self._install_result  # not _update_error: this is not about asking GitHub
+            self._install_result = None
+            self.refresh_update_card()
+        if self._update_done and not self._update_toasted:  # a handover from the last start, judged by the app itself
+            self._update_toasted = True
+            self.toast(self._update_done.split(":")[0])
+            self.refresh_update_card()
         if time.monotonic() - self._last_startup_check > 20:  # a registry read, so not every second
             self._last_startup_check = time.monotonic()
             self.refresh_startup_note()
@@ -5175,6 +5615,12 @@ class App:
             pystray.MenuItem("Black out every screen", lambda: put("toggle:all"),
                              checked=lambda _icon: bool(self.s["black_all_screens"])),
             pystray.Menu.SEPARATOR,
+            # plain words only: this is built on the tray's thread, and it must not install anything from here
+            pystray.MenuItem(lambda _icon: (f"Install {self._release['version']} - read what's new"
+                                            if self._release else "Check for updates"),
+                             lambda: put("updates"),
+                             enabled=lambda _icon: not self._update_busy),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", lambda: put("quit")))
 
     def refresh_tray(self, force=False):
@@ -5189,7 +5635,8 @@ class App:
         # Windows makes on its own still turns up here, three seconds late at worst.
         signature = (self._tray_state(), self.theme["accent"], bool(self.theme["dark"]), hint,
                      bool(self.s["enabled"]), bool(self.s["taskbar_clear"]), self.taskbar.get(),
-                     bool(self.s["black_all_screens"]), bool(self.is_black))
+                     bool(self.s["black_all_screens"]), bool(self.is_black),
+                     self._release["version"] if self._release else "")
         if not force and signature == getattr(self, "_tray_seen", None):
             return
         self._tray_seen = signature
@@ -5369,6 +5816,12 @@ class App:
                     self.set_snooze(int(cmd.split(":", 1)[1]))  # "snooze:30" from the tray's submenu
                 elif cmd.startswith("toggle:"):
                     self.toggle_from_tray(cmd.split(":", 1)[1])
+                elif cmd == "updates":
+                    self.show_window()
+                    if self._release:
+                        self.show_whats_new()
+                    else:
+                        self.check_updates(manual=True)
                 elif cmd == "test":
                     self.test_now()
                 elif cmd == "quit":
