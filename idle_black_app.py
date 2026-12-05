@@ -4790,6 +4790,7 @@ class App:
             self._update_result = None
             self._update_busy = ""
             self.s["update_last"] = int(time.time())
+            save_settings(self.s)  # 'once a day' has to survive closing the window, so the day is written down
             self._update_error = why_not
             self._release = None  # update_found is the one that decides whether it is worth showing
             if release:

@@ -6,6 +6,9 @@ __pycache__/
 # a built .exe that ended up next to the sources
 OLED Screensaver.exe
 
+# what gh release upload takes: built here, published on GitHub Releases, never committed
+OLED-Screensaver-*.zip
+
 # written when the program is run straight from this folder instead of from its settings folder
 settings.json
 saved_wallpaper.json

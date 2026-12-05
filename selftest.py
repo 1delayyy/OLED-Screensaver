@@ -235,6 +235,8 @@ def update_checks(app, module, root):
                                             "update_pending")}
     asked, said, downloaded = [], [], []
     errors = module.ERROR_COUNT  # the refusals below are errors on purpose, and the log keeps them
+    settings_file = module.SETTINGS_FILE  # the app's own file, which for a test run is in the temp folder
+    written = settings_file.read_text(encoding="utf-8")  # the doors below save settings for real, into this file
 
     def fake_latest(*_args, **_kwargs):
         asked.append("ask")
@@ -294,6 +296,9 @@ def update_checks(app, module, root):
               "9.9.9" in app.update_note.cget("text") and "20.0 MB" in app.update_detail.cget("text")
               and "windows-x64" in app.update_detail.cget("text"), card_lines())
         check("the day it asked is kept, so it does not ask again for a day", int(app.s["update_last"] or 0) > 0)
+        on_disk = json.loads(settings_file.read_text(encoding="utf-8"))
+        check("and that day is written down, so restarting the app does not mean asking GitHub again",
+              int(on_disk.get("update_last") or 0) > 0, f"the file says {on_disk.get('update_last')!r}")
         check("nothing is downloaded by looking", not downloaded, str(downloaded))
 
         app.s["update_seen"] = ""
@@ -548,6 +553,7 @@ def update_checks(app, module, root):
                 pass
         module.download_file = real_download
         app.refresh_update_card()
+        settings_file.write_text(written, encoding="utf-8")  # the file as it was before any of this
         urllib.request.urlopen = blocked_upload  # and still nothing to reach
 
 
