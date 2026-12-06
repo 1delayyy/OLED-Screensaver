@@ -9,6 +9,19 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Added
+
+- **A first-run script, and an in-app offer for the one thing a script cannot install.** `setup.bat` checks
+  Windows, Python and Wallpaper Engine in one go: it installs Python with winget when it is missing and only
+  needed for building, and it opens the right page for Wallpaper Engine when it is not - a paid Steam app, so
+  the honest maximum is the correct page and a person's one click. The app itself grows **Get Wallpaper
+  Engine** on the Wallpaper Engine card, shown exactly while the app cannot find one, which opens the same
+  click.
+
+---
+
 ## 1.10.3 — 6 December 2026
 
 ### Added

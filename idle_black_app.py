@@ -575,6 +575,33 @@ def find_we_dir(custom=""):
     return None
 
 
+WE_STORE_PAGE = "steam://store/431960"
+WE_SITE = "https://www.wallpaperengine.io/"
+
+
+def steam_installed():
+    """True if Steam is on this PC: from the Valve\\Steam registry key under either view of the machine key, or
+    from the two folders it usually lives in."""
+    try:
+        import winreg
+        for root, extra in ((winreg.HKEY_CURRENT_USER, 0),
+                            (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY)):
+            with winreg.OpenKey(root, r"Software\Valve\Steam", 0, winreg.KEY_READ | extra) as k:
+                winreg.QueryValueEx(k, "SteamPath")
+                return True
+    except OSError:
+        pass
+    return (Path(r"C:\Program Files (x86)\Steam\steam.exe").exists()
+            or Path(r"C:\Program Files\Steam\steam.exe").exists())
+
+
+def we_store_page():
+    """The one click that installs Wallpaper Engine: its Steam page when Steam is on this PC, the maker's site
+    when it is not. A paid Steam app cannot be installed by a script, so this is the honest maximum: the right
+    page, opened, and a human's one click."""
+    return WE_STORE_PAGE if steam_installed() else WE_SITE
+
+
 def we_exe(we_dir):
     """The Wallpaper Engine program to ask: the one matching the instance that is running now first, if there is
     one, then the other. Wallpaper Engine's own notes say to send the command to the program that matches the
@@ -3599,6 +3626,11 @@ class App:
         self.path_var = tk.StringVar(value=self.s["we_dir"])
         self.entry_for(row, self.path_var).pack(side="left", fill="x", expand=True)
         self.button(row, "Browse", self.browse).pack(side="left", padx=(8, 0))
+        self.we_get_btn = self.button(card, "Get Wallpaper Engine", self.get_wallpaper_engine)
+        self.tip(self.we_get_btn, "Wallpaper Engine is a paid Steam app, so no script can install it for you: "
+                                  "this opens the page where one click installs it. Run it as the same user as "
+                                  "this app afterwards, and the app will find it itself.")
+        self.refresh_we_get_button()
         self.startup = tk.BooleanVar(value=self.s["startup"])
         startup_check = self.check(card, "Start with Windows (minimised)", self.startup, self.on_change)
         startup_check.pack(anchor="w", pady=(10, 0))
@@ -4213,6 +4245,34 @@ class App:
             self.on_change()
             self.resolve_we()
 
+    def refresh_we_get_button(self):
+        """The 'Get Wallpaper Engine' offer exists exactly while the app cannot find one: once it is found the
+        card's own words say so, and an offer to install it would be noise."""
+        if not hasattr(self, "we_get_btn"):
+            return
+        show = not self.we_dir
+        if show != getattr(self, "_we_get_shown", None):
+            self._we_get_shown = show
+            if show:
+                self.we_get_btn.pack(anchor="w", pady=(self.pixels(4), 0))
+            else:
+                self.we_get_btn.pack_forget()
+
+    def get_wallpaper_engine(self):
+        """Open the one click that installs Wallpaper Engine: its Steam page when Steam is on this PC, the
+        maker's site when it is not. A paid Steam app cannot be installed by a script, so the script-equivalent
+        here is the page where a person's one click does it."""
+        page = we_store_page()
+        try:
+            if page.startswith("steam://"):
+                os.startfile(page)  # the shell knows the steam protocol; a browser tab would not
+            else:
+                webbrowser.open(page)
+        except Exception:
+            log_error("opening the Wallpaper Engine page")
+        self.set_status("Wallpaper Engine is a paid Steam app - I opened the page where one click installs it. "
+                        "Run it as the same user as this app, then it will be found automatically.")
+
     def resolve_we(self):
         self.we_dir = find_we_dir(self.path_var.get().strip())
         if self.we_dir and not self.path_var.get().strip():
@@ -4228,6 +4288,7 @@ class App:
             self._refill_wallpapers()
         if hasattr(self, "black_combo"):
             self.refresh_black_options()
+        self.refresh_we_get_button()
 
     def restore(self):
         if not (STATE_FILE.exists() and self.we_dir):

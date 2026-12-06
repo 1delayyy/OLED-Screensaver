@@ -116,8 +116,13 @@ and the self-test measures that text stays readable in all eight rather than lea
 
 - Windows 10 or 11, 64-bit. (Windows 11 is where the taskbar and title-bar work looks right.)
 - Wallpaper Engine installed and **running as the same user** as this app - if you run Wallpaper Engine as
-  administrator, a normal program cannot tell it what to do.
-- To build it yourself: Python 3.10 or newer from python.org, with "Add python.exe to PATH" ticked.
+  administrator, a normal program cannot tell it what to do. It is a paid Steam app, so it is the one thing no
+  script can install for you: **Get Wallpaper Engine** on the App tab (or `setup.bat` when building from source)
+  opens the one page where a click installs it.
+- To build it yourself: Python 3.10 or newer from python.org, with "Add python.exe to PATH" ticked - or let
+  `setup.bat` install it for you with winget.
+- New here? `setup.bat` checks Windows, Python and Wallpaper Engine in one go: it installs Python when it is
+  missing and only needed for building, and opens the right page for Wallpaper Engine when it is not.
 
 ---
 

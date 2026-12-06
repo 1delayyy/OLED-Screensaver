@@ -805,6 +805,27 @@ def main():
         ambiguous = module.parse_bought_date("6/12/2026")
         check("an ambiguous slash date follows this PC's own order",
               ambiguous == ("2026-12-06" if module.short_date_day_first() else "2026-06-12"), ambiguous)
+        keep_steam = module.steam_installed
+        try:
+            module.steam_installed = lambda: True
+            steam_page = module.we_store_page()
+            module.steam_installed = lambda: False
+            site_page = module.we_store_page()
+        finally:
+            module.steam_installed = keep_steam
+        check("the Wallpaper Engine offer goes to Steam when Steam is here, to the maker's site when not",
+              steam_page.startswith("steam://") and site_page.startswith("https://"), f"{steam_page} / {site_page}")
+        was_we = app.we_dir
+        app.we_dir = None
+        app.refresh_we_get_button()
+        offered = app.we_get_btn.winfo_manager() != ""
+        app.we_dir = "somewhere, for the test"
+        app.refresh_we_get_button()
+        quiet = app.we_get_btn.winfo_manager() == ""
+        app.we_dir = was_we
+        app.refresh_we_get_button()
+        check("the app offers to get Wallpaper Engine exactly while it cannot find one",
+              offered and quiet, f"offered={offered}, quiet={quiet}")
         pill = {}
         for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
             app.theme_var.set(app._theme_label(key))
