@@ -26,11 +26,12 @@ press a key. Nothing about Windows' own screensaver is touched.
   been spent black versus on.
 - **Counts the hours each screen has been lit**, and says something at 250 hours so its pixel-clean cycle does not
   slip past unnoticed - **Reset lit hours** clears the count once the cycle has run. **Check my panel for burn-in**
-  covers the chosen screen with white, grey, red, green, blue and black, to look for spots and ghosts; **Check for
+  covers the chosen screen with white, grey, red, green and blue, to look for spots and ghosts; **Check for
   greyscale banding** shows grey fields from dark to light, where a WOLED shows faint horizontal bands or patches;
-  **Look for dead pixels** goes through red, green, blue, white and black, where a dead pixel stays black and a
-  stuck one stays lit against fields it does not match. All three are a look, not a fix, and the monitor's own
-  cycle is the fix.
+  **Look for dead pixels** goes through red, green, blue and white, where a dead pixel stays black and a stuck one
+  stays lit against fields it does not match. None of the fields is black: on an OLED black is the pixels
+  switched off, and what it would show is caught by the other fields, save the rare pixel stuck lit in every
+  subpixel at once. All three are a look, not a fix, and the monitor's own cycle is the fix.
 - **Names the kind of OLED where the maker does.** Where a model's own spec sheet says WOLED or QD-OLED - ASUS's and
   Dell's sheets, matched word for word - the app says so and writes down where it read it; where nothing says, it
   calls it an OLED and says it will not guess, and **Its panel is** lets you tell it per screen.

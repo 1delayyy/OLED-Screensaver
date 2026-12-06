@@ -13,13 +13,17 @@ right, the split between those builds is not.
 
 ### Added
 
-- **The burn-in check shows the primaries too.** White, grey, red, green, blue and black, three seconds each:
-  ghosts of anything static that was left in one colour show in the colours they were left in, not only as dark
-  spots on white.
-- **A dead-pixel check of its own.** **Look for dead pixels** covers the chosen screen with red, green, blue,
-  white and black, two seconds each: a dead pixel stays black in all of them, and a stuck pixel stays lit in a
-  colour it does not match, so it shows against every field but its own. It shares the other checks' window and
-  its ask-first rule.
+- **The burn-in check shows the primaries too.** White, grey, red, green and blue, three seconds each: ghosts of
+  anything static that was left in one colour show in the colours they were left in, not only as dark spots on
+  white.
+- **A dead-pixel check of its own.** **Look for dead pixels** covers the chosen screen with red, green, blue and
+  white, two seconds each: a dead pixel stays black in all of them, and a stuck pixel stays lit in a colour it
+  does not match, so it shows against every field but its own. It shares the other checks' window and its
+  ask-first rule.
+- **No check shows a black field.** On an OLED black is the pixels switched off, so a black field shows nothing
+  the other fields do not: dead pixels show against any bright one, and a stuck pixel shows against every field
+  whose colour it does not match, which with the three primaries up is at least two of them. The one thing black
+  alone would catch is a pixel stuck on in every subpixel at once, which is rare enough to not be worth a field.
 
 ---
 

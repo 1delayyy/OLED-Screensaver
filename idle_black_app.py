@@ -941,18 +941,20 @@ def open_display_settings():
 # manufacturer's figure: the reminder tells the person to check their own manual, because panels differ.
 REST_REMINDER_HOURS = 250
 
-# The burn-in check, as (colour, seconds): full white to spot dark spots, mid grey to see unevenness, the primaries
-# to show ghosts of anything static left in one colour, then black to spot ones stuck bright. Kept as data so a
-# test can read it without flashing anybody's screen.
-TEST_PATTERN = (("white", 3.0), ("grey", 3.0), ("red", 3.0), ("green", 3.0), ("blue", 3.0), ("black", 3.0))
+# The burn-in check, as (colour, seconds): full white to spot dark spots, mid grey to see unevenness, and the
+# primaries to show ghosts of anything static left in one colour. No black field: on an OLED black is the pixels
+# switched off, and what it would show is caught by the other fields. Kept as data so a test can read it without
+# flashing anybody's screen.
+TEST_PATTERN = (("white", 3.0), ("grey", 3.0), ("red", 3.0), ("green", 3.0), ("blue", 3.0))
 
-# The dead-pixel check, as (colour, seconds): every primary in turn, then white and black. A dead pixel stays black
-# in all of them; a stuck pixel stays lit in one colour, so it shows against every field it does not match.
-DEAD_PIXEL_PATTERN = (("red", 2.0), ("green", 2.0), ("blue", 2.0), ("white", 2.0), ("black", 2.0))
+# The dead-pixel check, as (colour, seconds): every primary in turn, then white. A dead pixel stays black in all
+# of them; a stuck pixel stays lit in one colour, so it shows against every field it does not match. No black
+# field either: on an OLED that is the pixels off, and every stuck colour shows against the primaries anyway.
+DEAD_PIXEL_PATTERN = (("red", 2.0), ("green", 2.0), ("blue", 2.0), ("white", 2.0))
 
-# Fixed colours for the burn-in check, whatever the theme is: a panel test has to show true white, true grey and
-# true black, or it is not testing anything. The theme table is for the interface, not for this.
-PATTERN_COLORS = {"white": "#ffffff", "grey": "#808080", "black": "#000000",
+# Fixed colours for the panel checks, whatever the theme is: a test has to show true white, true grey and true
+# primaries, or it is not testing anything. The theme table is for the interface, not for this.
+PATTERN_COLORS = {"white": "#ffffff", "grey": "#808080",
                   "red": "#ff0000", "green": "#00ff00", "blue": "#0000ff"}
 
 
@@ -3342,13 +3344,15 @@ class App:
                        f"monitors run a 'pixel clean' or 'panel refresh' cycle from their own menu - your manual "
                        f"says when and how. This app counts how long each screen has been lit and says something "
                        f"at {REST_REMINDER_HOURS} hours. 'Check my panel for burn-in' covers the chosen screen "
-                       f"with white, grey, red, green, blue and black for three seconds each: dark spots show on "
-                       f"white, uneven patches on grey, ghosts of static things in the colours, and spots stuck "
-                       f"bright on black. 'Check for greyscale banding' shows grey fields from dark to light: on "
-                       f"a WOLED, faint horizontal bands or patches in them are the banding to look for. 'Look "
-                       f"for dead pixels' goes through red, green, blue, white and black: a dead pixel stays "
-                       f"black in all of them, a stuck one stays lit in a colour it does not match. All three "
-                       f"are a look, not a fix - the monitor's own cycle is the fix.")
+                       f"with white, grey, red, green and blue for three seconds each: dark spots show on white, "
+                       f"uneven patches on grey, and ghosts of static things in the colours. 'Check for "
+                       f"greyscale banding' shows grey fields from dark to light: on a WOLED, faint horizontal "
+                       f"bands or patches in them are the banding to look for. 'Look for dead pixels' goes "
+                       f"through red, green, blue and white: a dead pixel stays black in all of them, a stuck one "
+                       f"stays lit in a colour it does not match. None of the fields is black: on an OLED black "
+                       f"is the pixels switched off, and what it would show is caught by the other fields - save "
+                       f"for the rare pixel stuck lit in every subpixel at once. All three are a look, not a fix "
+                       f"- the monitor's own cycle is the fix.")
         self.refresh_display_choices()
 
         card = self.card(display_tab, "Resolution and refresh",
@@ -5354,10 +5358,10 @@ class App:
         self._pattern_btn, self._pattern_btn_text = self.pattern_btn, "Check my panel for burn-in"
         self.run_test_pattern([(PATTERN_COLORS[name], seconds) for name, seconds in test_pattern_plan()],
                               "burn-in check",
-                              "Cover the screen with white, grey, red, green, blue and black, three seconds "
-                              "each, to look for burn-in?\n\nDark spots show on white, uneven patches on grey, "
-                              "ghosts of anything static show in the colours, and spots stuck bright on black. "
-                              "This is a look, not a fix - the monitor's own pixel-clean cycle is the fix.")
+                              "Cover the screen with white, grey, red, green and blue, three seconds each, to "
+                              "look for burn-in?\n\nDark spots show on white, uneven patches on grey, and ghosts "
+                              "of anything static show in the colours. This is a look, not a fix - the monitor's "
+                              "own pixel-clean cycle is the fix.")
 
     def start_banding(self):
         """The greyscale banding check: grey fields from dark to light, to look for bands on a WOLED."""
@@ -5373,12 +5377,12 @@ class App:
         self._pattern_btn, self._pattern_btn_text = self.dead_btn, "Look for dead pixels"
         self.run_test_pattern([(PATTERN_COLORS[name], seconds) for name, seconds in dead_pixel_plan()],
                               "dead pixel check",
-                              "Cover the screen with red, green, blue, white and black, two seconds each, to "
-                              "look for dead and stuck pixels?\n\nA dead pixel stays black in every field; a "
-                              "stuck pixel stays lit in one colour, so it shows against every field it does not "
-                              "match. Look closely while each field is up. This is a look, not a fix: stuck "
-                              "pixels sometimes come back with slow flashing images, and a panel's own warranty "
-                              "is what fixes one that stays.")
+                              "Cover the screen with red, green, blue and white, two seconds each, to look for "
+                              "dead and stuck pixels?\n\nA dead pixel stays black in every field; a stuck pixel "
+                              "stays lit in one colour, so it shows against every field it does not match. Look "
+                              "closely while each field is up. This is a look, not a fix: stuck pixels sometimes "
+                              "come back with slow flashing images, and a panel's own warranty is what fixes one "
+                              "that stays.")
 
     def run_test_pattern(self, plan, what, question):
         """Cover the chosen screen with a test pattern - or stop it if it is already running. Asked first,

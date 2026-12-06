@@ -942,15 +942,19 @@ def main():
         # the four things the Screens tab can now do. Their helpers and buttons are checked here; the windows they
         # would put on your screens are never opened by a test, because they would flash the room.
         plan = module.test_pattern_plan()
-        check("the burn-in check is white, grey, the primaries and black, each for a few seconds",
-              [colour for colour, _ in plan] == ["white", "grey", "red", "green", "blue", "black"]
+        dead = module.dead_pixel_plan()
+        check("the burn-in check is white, grey and the three primaries, each for a few seconds",
+              [colour for colour, _ in plan] == ["white", "grey", "red", "green", "blue"]
               and all(seconds > 0 for _, seconds in plan)
               and all(colour in module.PATTERN_COLORS for colour, _ in plan), str(plan))
-        dead = module.dead_pixel_plan()
-        check("the dead-pixel check goes through every primary, then white and black",
-              [colour for colour, _ in dead] == ["red", "green", "blue", "white", "black"]
+        check("the dead-pixel check goes through every primary, then white",
+              [colour for colour, _ in dead] == ["red", "green", "blue", "white"]
               and all(seconds > 0 for _, seconds in dead)
               and all(colour in module.PATTERN_COLORS for colour, _ in dead), str(dead))
+        check("no test field is black, because on an OLED black is the pixels switched off",
+              "black" not in {c for c, _ in plan} | {c for c, _ in dead}
+              and "black" not in module.PATTERN_COLORS,
+              "a black field would turn the pixels off and show nothing the others miss")
         grey = module.grey_pattern_plan()
         check("the banding test walks grey fields from dark to light, and its greys are real greys",
               all(0 < level < 1 for level, _ in grey)
