@@ -9,6 +9,20 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Added
+
+- **The burn-in check shows the primaries too.** White, grey, red, green, blue and black, three seconds each:
+  ghosts of anything static that was left in one colour show in the colours they were left in, not only as dark
+  spots on white.
+- **A dead-pixel check of its own.** **Look for dead pixels** covers the chosen screen with red, green, blue,
+  white and black, two seconds each: a dead pixel stays black in all of them, and a stuck pixel stays lit in a
+  colour it does not match, so it shows against every field but its own. It shares the other checks' window and
+  its ask-first rule.
+
+---
+
 ## 1.9.0 — 6 December 2026
 
 ### Added

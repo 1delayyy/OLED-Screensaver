@@ -942,9 +942,15 @@ def main():
         # the four things the Screens tab can now do. Their helpers and buttons are checked here; the windows they
         # would put on your screens are never opened by a test, because they would flash the room.
         plan = module.test_pattern_plan()
-        check("the burn-in check is white, then grey, then black, each for a few seconds",
-              [colour for colour, _ in plan] == ["white", "grey", "black"] and all(seconds > 0 for _, seconds in plan)
+        check("the burn-in check is white, grey, the primaries and black, each for a few seconds",
+              [colour for colour, _ in plan] == ["white", "grey", "red", "green", "blue", "black"]
+              and all(seconds > 0 for _, seconds in plan)
               and all(colour in module.PATTERN_COLORS for colour, _ in plan), str(plan))
+        dead = module.dead_pixel_plan()
+        check("the dead-pixel check goes through every primary, then white and black",
+              [colour for colour, _ in dead] == ["red", "green", "blue", "white", "black"]
+              and all(seconds > 0 for _, seconds in dead)
+              and all(colour in module.PATTERN_COLORS for colour, _ in dead), str(dead))
         grey = module.grey_pattern_plan()
         check("the banding test walks grey fields from dark to light, and its greys are real greys",
               all(0 < level < 1 for level, _ in grey)
@@ -978,7 +984,8 @@ def main():
         settle(root)
         words = button_words(app._pages["Screens"][1])
         missing = [w for w in ("Show screen numbers", "Check my panel for burn-in", "Check for greyscale banding",
-                               "Reset lit hours", "Open display settings") if w not in words]
+                               "Look for dead pixels", "Reset lit hours", "Open display settings")
+                   if w not in words]
         check("the Screens tab offers all four new buttons, and the test has not pressed any of them",
               not missing, ", ".join(missing) or f"{len(words)} buttons on the page")
         if app._target_display():
