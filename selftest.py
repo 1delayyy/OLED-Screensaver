@@ -889,6 +889,79 @@ def main():
             shutil.rmtree(copy_dir, ignore_errors=True)
         check("the Desktop folder resolves to somewhere real, however OneDrive moved it",
               module.desktop_folder().is_dir(), str(module.desktop_folder()))
+
+        # ----- native Windows wallpaper: the fallback when there is no Wallpaper Engine -----
+        keep_driver, keep_we = app.s.get("wallpaper_driver"), app.we_dir
+        try:
+            app.we_dir = Path(HERE)  # stand in for 'Wallpaper Engine found'
+            app.s["wallpaper_driver"] = "auto"
+            auto_with = app.active_driver()
+            app.we_dir = None
+            auto_without = app.active_driver()
+            app.we_dir = keep_we
+            app.s["wallpaper_driver"] = "engine"
+            forced_engine = app.active_driver()
+            app.s["wallpaper_driver"] = "windows"
+            forced_windows = app.active_driver()
+        finally:
+            app.s["wallpaper_driver"], app.we_dir = keep_driver, keep_we
+        check("the driver follows Wallpaper Engine when auto, and obeys a forced choice",
+              (auto_with, auto_without, forced_engine, forced_windows) == ("engine", "windows", "engine", "windows"),
+              f"auto {auto_with}/{auto_without}, engine {forced_engine}, windows {forced_windows}")
+        black = module.native_black_image()
+        check("the black wallpaper image is a real file with something in it",
+              bool(black) and Path(black).exists() and Path(black).stat().st_size > 0, str(black))
+        bmp_dir = Path(tempfile.mkdtemp(prefix="oled-native-"))
+        try:
+            bmp_path = bmp_dir / "black.bmp"
+            module._write_black_bmp(bmp_path, 8, 6)
+            data = bmp_path.read_bytes()
+            check("the hand-written black BMP is a real 24-bit bitmap",
+                  data[:2] == b"BM" and int.from_bytes(data[18:22], "little") == 8
+                  and int.from_bytes(data[22:26], "little", signed=True) == 6
+                  and int.from_bytes(data[28:30], "little") == 24, data[:2].decode())
+        finally:
+            shutil.rmtree(bmp_dir, ignore_errors=True)
+        keep = {"wp": module.native_wallpaper_path, "set": module.set_native_wallpaper,
+                "black": module.native_black_image, "min": module.minimise_windows,
+                "hide": app.hide_extras, "show": app.show_extras, "driver": app.s.get("wallpaper_driver")}
+        calls = []
+        try:
+            module.native_wallpaper_path = lambda: r"C:\fake\wallpaper.jpg"
+            module.native_black_image = lambda: r"C:\fake\black.png"
+            module.set_native_wallpaper = lambda p: calls.append(("set", str(p))) or True
+            module.minimise_windows = lambda *a, **k: []
+            app.hide_extras = lambda: None
+            app.show_extras = lambda: None
+            app.s["wallpaper_driver"] = "windows"
+            module.NATIVE_STATE_FILE.unlink(missing_ok=True)
+            went_black = app.go_black()
+            saved = module.NATIVE_STATE_FILE.read_text(encoding="utf-8") if module.NATIVE_STATE_FILE.exists() else ""
+            calls.clear()
+            app.restore()  # the saved state is there, so restore() puts the wallpaper back
+            state_gone = not module.NATIVE_STATE_FILE.exists()
+        finally:
+            module.native_wallpaper_path, module.set_native_wallpaper = keep["wp"], keep["set"]
+            module.native_black_image, module.minimise_windows = keep["black"], keep["min"]
+            app.hide_extras, app.show_extras = keep["hide"], keep["show"]
+            app.s["wallpaper_driver"] = keep["driver"]
+            module.NATIVE_STATE_FILE.unlink(missing_ok=True)
+        check("going black through Windows' wallpaper remembers the picture, sets black, and puts it back",
+              went_black is True and json.loads(saved) == [[None, r"C:\fake\wallpaper.jpg"]]
+              and calls == [("set", r"C:\fake\wallpaper.jpg")] and state_gone,
+              f"black={went_black}, saved={saved}, calls={calls}")
+        keep_wp, keep_driver2 = module.native_wallpaper_path, app.s.get("wallpaper_driver")
+        try:
+            module.native_wallpaper_path = lambda: ""
+            app.s["wallpaper_driver"] = "windows"
+            module.NATIVE_STATE_FILE.unlink(missing_ok=True)
+            refused = app.go_black()
+            no_state = not module.NATIVE_STATE_FILE.exists()
+        finally:
+            module.native_wallpaper_path, app.s["wallpaper_driver"] = keep_wp, keep_driver2
+            module.NATIVE_STATE_FILE.unlink(missing_ok=True)
+        check("with no wallpaper showing, native mode refuses to black rather than lose the desktop",
+              refused is False and no_state, f"refused={refused}")
         pill = {}
         for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
             app.theme_var.set(app._theme_label(key))

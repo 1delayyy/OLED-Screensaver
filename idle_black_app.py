@@ -38,7 +38,7 @@ except Exception:
     pystray = Image = ImageDraw = None  # no tray icon, and make_tray_image knows not to try drawing one
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.10.5"
+APP_VERSION = "1.10.6"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -61,6 +61,9 @@ RUN_VALUE = "OLED Screensaver"
 STARTUP_LNK = (Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup"
                / f"{APP_NAME}.lnk")  # the second door, used when the registry entry is refused
 DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
+            # 'auto' drives Wallpaper Engine when it is found and Windows' own wallpaper when it is not;
+            # 'engine' and 'windows' force one or the other
+            "wallpaper_driver": "auto",
             "display": "all", "restore_windows": False, "auto_pause": True,
             "dark_mode": True, "theme": "dark", "hide_icons": True, "taskbar_while_black": False,
             # 'theme' is the choice from 1.7.0 on; 'dark_mode' is what the chosen theme says about itself, kept so
@@ -869,6 +872,91 @@ def open_wallpaper(exe, file, monitor=None):
         raise
     log("ran: " + " ".join(cmd) + f"  -> exit code {result.returncode}")
     return result.returncode
+
+
+# ---------- native Windows wallpaper: the fallback when there is no Wallpaper Engine ----------
+# SystemParametersInfo is the plain Win32 call every wallpaper-changing program uses - no COM, no shell object,
+# nothing that can hand back a faulting pointer. The app sets a black picture as the desktop background to go
+# black, remembers the picture that was showing, and sets it back on wake. The wallpaper style is left exactly
+# as it was, so a person's own wallpaper returns the way they had it.
+NATIVE_STATE_FILE = APP_DIR / "saved_native_wallpaper.json"
+NATIVE_BLACK_NAME = "native_black.png"
+SPI_SETDESKWALLPAPER = 0x0014
+SPI_GETDESKWALLPAPER = 0x0073
+SPIF_UPDATEINIFILE = 0x0001
+SPIF_SENDCHANGE = 0x0002
+
+
+def native_wallpaper_path():
+    """The wallpaper Windows is showing right now - the live answer, not a registry copy that can lag - or ""
+    when there is no picture (a solid-colour background counts as none)."""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        if ctypes.windll.user32.SystemParametersInfoW(SPI_GETDESKWALLPAPER, 512, buf, 0):
+            return buf.value
+    except Exception:
+        pass
+    try:  # the registry copy, should the live call ever refuse
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as key:
+            value, _ = winreg.QueryValueEx(key, "Wallpaper")
+            return str(value)
+    except OSError:
+        return ""
+
+
+def set_native_wallpaper(path):
+    """Put `path` on the desktop. Returns whether Windows took it. The style is not touched, so the picture
+    returns under whatever fit the person already chose."""
+    try:
+        return bool(ctypes.windll.user32.SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER, 0, ctypes.c_wchar_p(str(path)), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE))
+    except Exception:
+        return False
+
+
+def native_black_image():
+    """A solid black picture to set as the wallpaper when going black. Made as large as the whole desktop so it
+    covers every screen under any wallpaper style; a solid colour saves to a few kilobytes. Created once, kept."""
+    path = APP_DIR / NATIVE_BLACK_NAME
+    bmp = path.with_suffix(".bmp")  # the no-Pillow fallback
+    for candidate in (path, bmp):
+        if candidate.exists() and candidate.stat().st_size:
+            return str(candidate)
+    monitors = list_monitors()
+    if monitors:
+        left = min(m["x"] for m in monitors)
+        top = min(m["y"] for m in monitors)
+        width = max(1, min(max(m["x"] + m["w"] for m in monitors) - left, 8192))
+        height = max(1, min(max(m["y"] + m["h"] for m in monitors) - top, 8192))
+    else:
+        width, height = 1920, 1080
+    if Image is not None:
+        try:
+            Image.new("RGB", (width, height), (0, 0, 0)).save(path, "PNG")
+            return str(path)
+        except Exception:
+            pass
+    try:  # no Pillow to be seen: a modest solid-black BMP still blacks every screen that is not 'centre'
+        _write_black_bmp(bmp, min(width, 1024), min(height, 1024))
+        return str(bmp)
+    except OSError:
+        return None
+
+
+def _write_black_bmp(path, w, h):
+    """A solid black 24-bit BMP, written by hand so native mode never depends on Pillow being importable."""
+    row = (w * 3 + 3) // 4 * 4
+    pixels = b"\x00" * (row * h)
+    file_header = struct.pack("<2sIHHI", b"BM", 54 + len(pixels), 0, 0, 54)
+    info_header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pixels), 0, 0, 0, 0)
+    with open(path, "wb") as fh:
+        fh.write(file_header + info_header + pixels)
+
+
+# The drop-down on the App tab: which program drives the black screen. 'auto' is the honest default - it uses
+# Wallpaper Engine when it is there and Windows' own wallpaper when it is not.
+DRIVER_LABELS = ["Auto-detect (Wallpaper Engine first)", "Wallpaper Engine", "Windows wallpaper"]
+DRIVER_KEYS = ["auto", "engine", "windows"]
 
 
 # ---------- which screen a choice means ----------
@@ -3333,7 +3421,10 @@ class App:
         self.start_windows_watch()
         if start_minimized:
             self.hide_window()
-        log(f"{APP_NAME} {APP_VERSION} started (Wallpaper Engine: {self.we_dir})")
+        if self.active_driver() == "windows":
+            log(f"{APP_NAME} {APP_VERSION} started (driving Windows' own wallpaper)")
+        else:
+            log(f"{APP_NAME} {APP_VERSION} started (Wallpaper Engine: {self.we_dir})")
         self.finish_pending_update()  # did the version the last handover promised actually start? said before the
         self.run_health_check()       # health check reads it, because that is where a failed swap belongs
         self.refresh_update_card()
@@ -3739,8 +3830,19 @@ class App:
         self.care_note.pack(anchor="w", pady=(8, 0))
 
         # ----- App tab -----
-        card = self.card(app_tab, "Wallpaper Engine")
-        self.label(card, "Folder (found automatically):").pack(anchor="w")
+        card = self.card(app_tab, "Wallpaper app")
+        self.label(card, "Drive the black screen with:").pack(anchor="w")
+        self.driver_var = tk.StringVar(value=self._driver_label(self.s.get("wallpaper_driver", "auto")))
+        driver_combo = self.combo_for(card, self.driver_var, DRIVER_LABELS, self.on_driver_change)
+        driver_combo.pack(fill="x", pady=(4, 0))
+        self.tip(driver_combo, "Auto-detect drives Wallpaper Engine when it is found, and Windows' own wallpaper "
+                               "when it is not - so the protection works even without Wallpaper Engine. Windows "
+                               "wallpaper mode blacks every screen at once; blacking one screen at a time is what "
+                               "a wallpaper app is for.")
+        self.driver_note = self.label(card, "", muted=True)
+        self.driver_note.pack(anchor="w", pady=(6, 0))
+        self.refresh_driver_note()
+        self.label(card, "Folder (found automatically):").pack(anchor="w", pady=(8, 0))
         row = self.row(card)
         row.pack(fill="x", pady=(4, 0))
         self.path_var = tk.StringVar(value=self.s["we_dir"])
@@ -4371,6 +4473,35 @@ class App:
             self.on_change()
             self.resolve_we()
 
+    def _driver_label(self, key):
+        try:
+            return DRIVER_LABELS[DRIVER_KEYS.index(str(key))]
+        except ValueError:
+            return DRIVER_LABELS[0]
+
+    def on_driver_change(self):
+        """The drop-down chose a driver: keep the setting, save it, and say what is now driving."""
+        label = self.driver_var.get()
+        try:
+            self.s["wallpaper_driver"] = DRIVER_KEYS[DRIVER_LABELS.index(label)]
+        except ValueError:
+            self.s["wallpaper_driver"] = "auto"
+        self.on_change()
+        self.refresh_driver_note()
+
+    def refresh_driver_note(self):
+        """One plain line saying which program is driving the black screen right now, and what that means."""
+        if not hasattr(self, "driver_note"):
+            return
+        if self.active_driver() == "windows":
+            self.set_text(self.driver_note, "Driving Windows' own wallpaper: it blacks every screen at once and "
+                                            "puts your wallpaper back when you return. No Wallpaper Engine needed.")
+        elif self.we_dir:
+            self.set_text(self.driver_note, f"Driving Wallpaper Engine ({self.we_dir}).")
+        else:
+            self.set_text(self.driver_note, "Wallpaper Engine not found - Windows' own wallpaper will drive the "
+                                            "black screen instead.")
+
     def refresh_we_get_button(self):
         """The 'Get Wallpaper Engine' offer exists exactly while the app cannot find one: once it is found the
         card's own words say so, and an offer to install it would be noise."""
@@ -4415,8 +4546,12 @@ class App:
         if hasattr(self, "black_combo"):
             self.refresh_black_options()
         self.refresh_we_get_button()
+        self.refresh_driver_note()
 
     def restore(self):
+        if NATIVE_STATE_FILE.exists():  # a black screen driven through Windows' own wallpaper
+            self.restore_native()
+            return
         if not (STATE_FILE.exists() and self.we_dir):
             return
         try:
@@ -4483,7 +4618,8 @@ class App:
                              for i, m in enumerate(list_monitors()))
             lines = [f"{APP_NAME} {APP_VERSION} - made by {APP_AUTHOR}", "", "Health check:"] + list(self._health) + [
                 "", f"Displays: {mons}", f"Panels: {panel_summary(self._displays, self.s)}",
-                f"Wallpaper Engine folder: {self.we_dir}",
+                ("Wallpaper driver: Windows' own wallpaper" if self.active_driver() == "windows"
+                 else f"Wallpaper Engine folder: {self.we_dir}"),
                 f"Windows build: {windows_build()}",
                 "Windows events this session: " + (", ".join(f"{name} {count}" for name, count
                                                               in sorted(self._events_seen.items()))
@@ -4492,21 +4628,27 @@ class App:
                 f"Keyboard and mouse go to the desktop: {session_desktop() or '(not your session)'}",
                 f"Taskbar effect: {'clear' if self._clear_applied else 'fade' if self._fade_applied else 'off'} "
                 f"(last check: {self._clear_result})", "Taskbar windows:"] + describe_taskbar() + [""]
-            header = len(lines)
-            for e in (read_entries(self.we_dir) if self.we_dir else []):
-                lines += [f"[{e['key'] or 'single'}] {e['title']}", f"  file: {e['file']}",
-                          f"  config: {json.dumps(e['raw'])[:500]}", ""]
-            if len(lines) <= header:
-                lines.append("No selected wallpapers found in config.json")
-            choice = self.s["restore_choice"]
-            saved_line = (f"{choice['title']}  ({choice['file']})"
-                          if self.s["restore_mode"] == "fixed" and choice else "Automatic")
-            lines += ["Saved in this app as the wallpaper to go back to: " + saved_line,
-                      "Wallpaper Engine reports it is showing (main screen): "
-                      + str(self._wp_now or "(no answer - reading Wallpaper Engine's config.json instead)"),
-                      f"Times Wallpaper Engine was asked: {self._wp_queries} (last at {self._wp_last_query})",
-                      "", "Will restore:",
-                      json.dumps(self.apply_restore_choice(self.wallpaper_before(LOOKBACK_SECONDS)))]
+            if self.active_driver() == "windows":
+                saved = NATIVE_STATE_FILE.read_text(encoding="utf-8") if NATIVE_STATE_FILE.exists() \
+                    else "(none - not black)"
+                lines += [f"Current Windows wallpaper: {native_wallpaper_path() or '(none showing)'}",
+                          "Saved to restore when the black screen ends: " + saved]
+            else:
+                header = len(lines)
+                for e in (read_entries(self.we_dir) if self.we_dir else []):
+                    lines += [f"[{e['key'] or 'single'}] {e['title']}", f"  file: {e['file']}",
+                              f"  config: {json.dumps(e['raw'])[:500]}", ""]
+                if len(lines) <= header:
+                    lines.append("No selected wallpapers found in config.json")
+                choice = self.s["restore_choice"]
+                saved_line = (f"{choice['title']}  ({choice['file']})"
+                              if self.s["restore_mode"] == "fixed" and choice else "Automatic")
+                lines += ["Saved in this app as the wallpaper to go back to: " + saved_line,
+                          "Wallpaper Engine reports it is showing (main screen): "
+                          + str(self._wp_now or "(no answer - reading Wallpaper Engine's config.json instead)"),
+                          f"Times Wallpaper Engine was asked: {self._wp_queries} (last at {self._wp_last_query})",
+                          "", "Will restore:",
+                          json.dumps(self.apply_restore_choice(self.wallpaper_before(LOOKBACK_SECONDS)))]
             tail = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-12:] if LOG_FILE.exists() else []
             lines += ["", "Recent log (newest last):"] + (tail or ["(nothing logged yet)"])
         except Exception as ex:
@@ -4527,7 +4669,8 @@ class App:
         one thing here that can disturb the screen, so it happens only when its settings file changed or every two
         minutes, never while a game, video or call is active, and never if you switched it off on the first tab.
         Returns True if it asked."""
-        if not (self.s["watch_wallpaper"] and self.we_dir) or self.is_black or self._busy:
+        if not (self.s["watch_wallpaper"] and self.we_dir and self.active_driver() == "engine") \
+                or self.is_black or self._busy:
             return False
         try:
             mtime = (self.we_dir / "config.json").stat().st_mtime
@@ -4560,6 +4703,9 @@ class App:
 
     def sample_wallpaper(self):
         """Remember what Wallpaper Engine is showing on the main screen (recorded only when it changes)."""
+        if self.active_driver() == "windows":
+            self._sample_native()
+            return
         if not self.we_dir:
             return
         main = None
@@ -4582,6 +4728,19 @@ class App:
             self.history.append((time.monotonic(), main))
             del self.history[:-50]
             self._remembered_title = wallpaper_title(self.we_dir, main[0][1])
+            self.refresh_name()
+
+    def _sample_native(self):
+        """Keep the 'remembered wallpaper' line honest while driving Windows' own wallpaper: show the picture on
+        the desktop now, as long as it is not our own black screen."""
+        path = native_wallpaper_path()
+        if not path:
+            return
+        if Path(path).name.lower() in (NATIVE_BLACK_NAME.lower(), NATIVE_BLACK_NAME.lower()[:-4] + ".bmp"):
+            return  # our own black picture - not a wallpaper worth remembering
+        title = Path(path).stem
+        if title != self._remembered_title:
+            self._remembered_title = title
             self.refresh_name()
 
     def wallpaper_before(self, seconds):
@@ -4620,7 +4779,61 @@ class App:
             return None
         return screen_choice(self.s["black_screen"])
 
+    def active_driver(self):
+        """Which wallpaper program actually drives the black screen right now: 'engine' or 'windows'. 'auto'
+        means Wallpaper Engine when it is found, and Windows' own wallpaper when it is not."""
+        mode = str(self.s.get("wallpaper_driver", "auto"))
+        if mode == "windows":
+            return "windows"
+        if mode == "engine":
+            return "engine"
+        return "engine" if self.we_dir else "windows"
+
+    def go_black_native(self):
+        """Black the screens through Windows' own wallpaper: remember the picture that is showing, set black,
+        put the windows away. No Wallpaper Engine, and no COM - SystemParametersInfo only. Every screen goes
+        black at once; per-screen blacking is what a wallpaper app is for."""
+        current = native_wallpaper_path()
+        if not current:
+            return False  # nothing showing to put back - the same honesty as the Wallpaper Engine path
+        black = native_black_image()
+        if not black:
+            return False
+        try:
+            NATIVE_STATE_FILE.write_text(json.dumps([[None, current]]), encoding="utf-8")
+        except OSError:
+            return False
+        if not set_native_wallpaper(black):
+            NATIVE_STATE_FILE.unlink(missing_ok=True)
+            return False
+        log(f"going black (Windows wallpaper); will restore {current}")
+        self.minimised = minimise_windows(self.s["display"])
+        self.hide_extras()
+        return True
+
+    def restore_native(self):
+        """Put the wallpaper that was showing before the black screen back, the way Windows had it."""
+        try:
+            items = json.loads(NATIVE_STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log_error("reading the saved Windows wallpaper")
+            return  # keep the file so a later attempt can still put the wallpaper back
+        restored = True
+        for item in items if isinstance(items, list) else []:
+            try:
+                _selector, path = item
+            except (TypeError, ValueError):
+                continue
+            if path and not set_native_wallpaper(path):
+                restored = False
+        if restored:
+            NATIVE_STATE_FILE.unlink(missing_ok=True)
+        else:
+            log_error("putting the Windows wallpaper back - will retry at next start")
+
     def go_black(self):
+        if self.active_driver() == "windows":
+            return self.go_black_native()
         self.sample_wallpaper()
         exe = we_exe(self.we_dir)
         if not exe:
@@ -4677,7 +4890,7 @@ class App:
             if self.test_end:          # a test is running - revert right away
                 self.end_black()
             return
-        if not self.we_dir:
+        if self.active_driver() == "engine" and not self.we_dir:
             self.set_status("Wallpaper Engine not found - use Browse.")
             return
         try:
@@ -4686,6 +4899,8 @@ class App:
                 self.is_black = True
                 self.test_end = time.monotonic() + TEST_SECONDS
                 self.test_btn.config(text="Revert now")
+            elif self.active_driver() == "windows":
+                self.set_status("Couldn't black the screens through Windows' wallpaper - see Details.")
             else:
                 self.set_status("Couldn't read current wallpaper from config.json - see Details.")
         except Exception as e:
@@ -4840,6 +5055,18 @@ class App:
 
     def choose_wallpaper(self, path):
         """Show the picked wallpaper now. If the screen is black at the moment, use it when the black ends."""
+        if self.active_driver() == "windows":  # no Wallpaper Engine: Windows' own wallpaper does the showing
+            if self.is_black:
+                try:
+                    NATIVE_STATE_FILE.write_text(json.dumps([[None, str(path)]]), encoding="utf-8")
+                except OSError:
+                    pass
+                return "  (it will appear when the black screen ends)"
+            if set_native_wallpaper(path):
+                self._remembered_title = Path(path).stem
+                self.refresh_name()
+                return "  - applied"
+            return "  (Windows would not set that picture)"
         if self.is_black:
             try:
                 STATE_FILE.write_text(json.dumps([[None, str(path)]]), encoding="utf-8")
@@ -5428,35 +5655,45 @@ class App:
         def add(state, text):
             lines.append(f"[{state}] {text}")
 
-        we = self.we_dir
-        add("OK" if we else "FAIL", f"Wallpaper Engine folder: {we}" if we else
-            "Wallpaper Engine folder not found - set it in the App tab")
-        exe = we_exe(we) if we else None
-        add("OK" if exe else "FAIL", f"Program found: {exe.name}" if exe else "Wallpaper Engine program not found")
-        running = bool(running_exe_names() & {"wallpaper32.exe", "wallpaper64.exe"})
-        add("OK" if running else "FAIL", "Wallpaper Engine is running" if running else
-            "Wallpaper Engine is not running - start it")
-        if exe:
-            current = get_current_wallpaper(exe)
-            if current:
-                add("OK", f"Wallpaper Engine answers commands (main screen: {wallpaper_title(we, current)})")
-            elif running:
-                add("WARN", "Wallpaper Engine is running but did not answer getWallpaper. On some builds that "
-                            "answer is not handed to a program that asks at all - Wallpaper Engine's own notes "
-                            "say so - so this app reads config.json instead, which can lag behind what is "
-                            "showing")
-            else:
-                add("WARN", "Wallpaper Engine didn't answer. If it runs as administrator, a normal app can't "
-                            "control it")
-        if we:
-            try:
-                count = len(read_entries(we))
-                add("OK" if count else "WARN", f"config.json readable ({count} screen entries)")
-            except Exception as e:
-                add("WARN", f"Couldn't read config.json: {e}")
-            black = we / "projects" / "myprojects" / BLACK_NAME / "project.json"
-            add("OK" if black.exists() else "WARN", "Black wallpaper is in place" if black.exists() else
-                "Black wallpaper is missing (it is created automatically when the folder is writable)")
+        if self.active_driver() == "windows":
+            add("OK", "Driving Windows' own wallpaper - no Wallpaper Engine needed.")
+            current = native_wallpaper_path()
+            add("OK" if current else "WARN", f"Current wallpaper readable: {current}" if current else
+                "Couldn't read a current wallpaper - a black screen would have nothing to go back to")
+            black = native_black_image()
+            add("OK" if black else "WARN", "Black wallpaper image is in place" if black else
+                "Couldn't create the black wallpaper image - the settings folder may not be writable")
+        else:
+            we = self.we_dir
+            add("OK" if we else "FAIL", f"Wallpaper Engine folder: {we}" if we else
+                "Wallpaper Engine folder not found - set it in the App tab")
+            exe = we_exe(we) if we else None
+            add("OK" if exe else "FAIL", f"Program found: {exe.name}" if exe else
+                "Wallpaper Engine program not found")
+            running = bool(running_exe_names() & {"wallpaper32.exe", "wallpaper64.exe"})
+            add("OK" if running else "FAIL", "Wallpaper Engine is running" if running else
+                "Wallpaper Engine is not running - start it")
+            if exe:
+                current = get_current_wallpaper(exe)
+                if current:
+                    add("OK", f"Wallpaper Engine answers commands (main screen: {wallpaper_title(we, current)})")
+                elif running:
+                    add("WARN", "Wallpaper Engine is running but did not answer getWallpaper. On some builds that "
+                                "answer is not handed to a program that asks at all - Wallpaper Engine's own notes "
+                                "say so - so this app reads config.json instead, which can lag behind what is "
+                                "showing")
+                else:
+                    add("WARN", "Wallpaper Engine didn't answer. If it runs as administrator, a normal app can't "
+                                "control it")
+            if we:
+                try:
+                    count = len(read_entries(we))
+                    add("OK" if count else "WARN", f"config.json readable ({count} screen entries)")
+                except Exception as e:
+                    add("WARN", f"Couldn't read config.json: {e}")
+                black = we / "projects" / "myprojects" / BLACK_NAME / "project.json"
+                add("OK" if black.exists() else "WARN", "Black wallpaper is in place" if black.exists() else
+                    "Black wallpaper is missing (it is created automatically when the folder is writable)")
         want, how = bool(self.s["startup"]), startup_how()
         if want == bool(how):
             add("OK", f"Start with Windows: {'on (' + how + ')' if how else 'off'}")
@@ -6807,7 +7044,8 @@ class App:
             if self._fade_win is not None and (not self.enabled.get() or snoozed or reason or not allowed):
                 self.cancel_fade()  # something changed while dimming - stop and bring the screen back
             if not self.we_dir:
-                self.resolve_we()
+                self.resolve_we()  # keep looking, in case Wallpaper Engine shows up later
+            if self.active_driver() == "engine" and not self.we_dir:
                 self.set_status("Wallpaper Engine not found - use Browse.")
             elif not self.enabled.get():
                 self.set_status("Disabled.")

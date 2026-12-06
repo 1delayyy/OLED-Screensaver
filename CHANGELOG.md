@@ -9,6 +9,20 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Added
+
+- **Native Windows wallpaper support - the protection now works without Wallpaper Engine.** When Wallpaper
+  Engine is not found, or you choose it yourself, the app drives Windows' own wallpaper instead: it remembers
+  the picture that is showing, sets a black one through `SystemParametersInfo` - the plain Win32 call every
+  wallpaper-changing program uses, with no COM anywhere near your PC - and puts yours back when you return,
+  under the fit you already had. A new **Drive the black screen with** picker on the App tab offers
+  Auto-detect (Wallpaper Engine first), Wallpaper Engine, or Windows wallpaper. The honest limit: native mode
+  blacks every screen at once, because blacking one screen at a time is what a wallpaper app is for.
+
+---
+
 ## 1.10.5 — 6 December 2026
 
 ### Added

@@ -13,7 +13,9 @@ game HUD — and makes the Windows 11 taskbar properly see-through instead of gr
 
 It drives [Wallpaper Engine](https://www.wallpaperengine.io/) to do the blacking: the "screensaver" is a plain
 black wallpaper project, so whatever Wallpaper Engine was showing comes straight back when you touch the mouse or
-press a key. Nothing about Windows' own screensaver is touched.
+press a key. No Wallpaper Engine? It falls back to Windows' own wallpaper - a black picture set through the plain
+Win32 call, put back when you return - so the protection works without it. Nothing about Windows' own screensaver
+is touched.
 
 </div>
 
@@ -118,10 +120,12 @@ and the self-test measures that text stays readable in all eight rather than lea
 ## What you need
 
 - Windows 10 or 11, 64-bit. (Windows 11 is where the taskbar and title-bar work looks right.)
-- Wallpaper Engine installed and **running as the same user** as this app - if you run Wallpaper Engine as
-  administrator, a normal program cannot tell it what to do. It is a paid Steam app, so it is the one thing no
-  script can install for you: **Get Wallpaper Engine** on the App tab (or `setup.bat` when building from source)
-  opens the one page where a click installs it.
+- Wallpaper Engine (recommended, but optional) for blacking one screen at a time and the fullest experience. It
+  must run **as the same user** as this app - if it runs as administrator, a normal program cannot tell it what to
+  do. It is a paid Steam app, so no script can install it for you: **Get Wallpaper Engine** on the App tab (or
+  `setup.bat` when building from source) opens the page where a click installs it. Without it, the app drives
+  Windows' own wallpaper instead - every screen blacks at once - which **Drive the black screen with** on the App
+  tab controls.
 - To build it yourself: Python 3.10 or newer from python.org, with "Add python.exe to PATH" ticked - or let
   `setup.bat` install it for you with winget.
 - New here? `setup.bat` checks Windows, Python and Wallpaper Engine in one go: it installs Python when it is
