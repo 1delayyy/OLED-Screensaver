@@ -7,6 +7,7 @@ Closing the window hides it (to the tray if available, else the taskbar); use Qu
 """
 import ctypes
 import hashlib
+import icon_art
 import json
 import locale
 import os
@@ -16,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -1846,13 +1848,35 @@ def resource_path(name):
     return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / name
 
 
-def set_window_icon(root):
+def icon_cache_dir():
+    """Where the per-theme icons are kept: beside the settings when packaged, in the temp folder when run from
+    source, so a development run never leaves files in the repository."""
+    return APP_DIR if FROZEN else Path(tempfile.gettempdir()) / "oled-screensaver-icons"
+
+
+def theme_icon_path(key, theme):
+    """The .ico of one theme, drawn from the shared art with that theme's palette and cached on disk: built once
+    per theme per version, reused from then on. Older versions' files are cleaned out as they are passed by."""
+    folder = icon_cache_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("icon-*.ico"):
+        if not old.name.startswith(f"icon-{APP_VERSION}-"):
+            old.unlink(missing_ok=True)
+    path = folder / f"icon-{APP_VERSION}-{key}.ico"
+    if not path.exists():
+        path.write_bytes(icon_art.ico_bytes(icon_art.SIZES, icon_art.palette_for(theme)))
+    return path
+
+
+def set_window_icon(root, key=None, theme=None):
+    """The window's icon: the theme's own one when a theme is named, the shipped oled.ico otherwise (the
+    installer dialog and anything before the first theme is known). A missing icon should never stop the app."""
     try:
-        icon = resource_path("oled.ico")
-        if icon.exists():
-            root.iconbitmap(default=str(icon))
+        path = theme_icon_path(key, theme) if key and theme else resource_path("oled.ico")
+        if Path(path).exists():
+            root.iconbitmap(default=str(path))
     except Exception:
-        pass  # a missing icon should never stop the app
+        pass
 
 
 INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs" / APP_NAME
@@ -3830,7 +3854,8 @@ class App:
         """Recolour the whole window from the current theme. ttk widgets are handled by the style table below;
         plain Tk widgets are walked, and each one carries a small role name (_bd_role) saying which of the
         theme's colours belongs to it, so no individual widget is named here."""
-        t = self.theme = THEMES[self._theme_key()]
+        key = self._theme_key()
+        t = self.theme = THEMES[key]
         self.root.bd_theme = t  # tooltips read their colours from here when they appear
         self.root.configure(bg=t["bg"])
         self._style(t)
@@ -3842,6 +3867,7 @@ class App:
                          ("*TCombobox*Listbox.selectForeground", t["accent_fg"])):
             self.root.option_add(opt, val)  # the drop-down list of a combobox is a plain Tk listbox
         set_titlebar_dark(self.root, t["dark"])
+        set_window_icon(self.root, key, t)  # the window's icon follows the theme out of the window too
         self.refresh_tray()  # the theme carries on out to the tray icon, not just inside this window
         self.refresh_chip()
 

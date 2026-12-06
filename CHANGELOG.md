@@ -9,6 +9,18 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Changed
+
+- **The icon is new, and follows your theme.** The crescent now rests on an ink-gradient tile with a bezel
+  catch-light along its top edge and a soft halo around the moon, and picking a theme redraws the window icon in
+  that theme's own palette: tile from its background, moon from its foreground, halo from its accent. The tray icon
+  already took the chosen theme's accent; now the window icon does too, and both the shipped .ico and the per-theme
+  icons are drawn from one shared art module, so they cannot drift apart.
+
+---
+
 ## 1.10.0 — 6 December 2026
 
 ### Added

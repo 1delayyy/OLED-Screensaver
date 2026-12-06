@@ -47,8 +47,10 @@ press a key. Nothing about Windows' own screensaver is touched.
   out from Windows' own list of modes, because a monitor's own data does not always describe its panel.
 - **Eight colour schemes** to pick from in the Taskbar & looks tab: the plain dark and light it started with (Sumi 墨
   and Paper 和紙) plus six dark ones named after Japanese colours - Sakura 桜, Matcha 抹茶, Ai 藍, Kintsugi 金継ぎ,
-  Momiji 紅葉 and Fuji 藤. Each carries the same set of colours, the tray icon takes the chosen theme's accent, and
-  the self-test measures that text stays readable in all eight rather than leaving it to be eyeballed.
+  Momiji 紅葉 and Fuji 藤. Each carries the same set of colours, the tray icon takes the chosen theme's accent, the
+  crescent icon is redrawn in the theme's own palette - tile from its background, moon from its foreground, halo
+  from its accent - and the self-test measures that text stays readable in all eight rather than leaving it to be
+  eyeballed.
 - **Keeps itself up to date.** Once a day it asks GitHub whether a newer release exists, tells you with a
   notification, shows you the release's own notes in a **What's new** window, and - if you say yes - downloads it,
   checks its SHA-256 against the digest GitHub publishes for that file, and swaps its own folder over after closing.
@@ -121,8 +123,9 @@ passed.
 ## How it is put together
 
 One file, `idle_black_app.py` - the interface, Wallpaper Engine's command line, the Windows calls for the taskbar,
-the monitors and the session. `selftest.py` drives it for testing; `make_icon.py` draws the tray and window icon;
-`CHANGELOG.md` lists what came in each version.
+the monitors and the session. `selftest.py` drives it for testing; `icon_art.py` is the icon art, shared by
+`make_icon.py` (which builds the shipped .ico) and by the app itself, which redraws the window icon per theme from
+the same module; `CHANGELOG.md` lists what came in each version.
 The interface is built from a small colour table per theme and a handful of widgets (a slider, a checkbox, cards,
 scrolling pages), so a theme change recolours everything at once.
 

@@ -749,6 +749,21 @@ def main():
                  for key, theme in module.THEMES.items()}  # tobytes, not the Pillow call that is on its way out
         check("the tray icon is drawn in the theme's own accent", len(set(icons.values())) == len(icons),
               f"{len(icons)} themes, {len(set(icons.values()))} different icons")
+
+        def luminance(rgb):  # a rough 'how bright is this', enough to say a moon reads against its tile
+            r, g, b = (c / 255 for c in rgb)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        palettes = {key: module.icon_art.palette_for(theme) for key, theme in module.THEMES.items()}
+        check("every theme's icon palette has a moon that reads against its own tile",
+              all(abs(luminance(p["moon"]) - luminance(p["tile_top"])) > 0.5
+                  and all(0 <= c <= 255 for rgb in p.values() for c in rgb) for p in palettes.values()),
+              f"{len(palettes)} themes derived from the theme table")
+        drawn = {key: module.theme_icon_path(key, theme).read_bytes() for key, theme in module.THEMES.items()}
+        check("each theme draws its own window icon, as a real .ico",
+              all(data[:4] == b"\x00\x00\x01\x00" for data in drawn.values())
+              and len(set(drawn.values())) == len(drawn),
+              f"{len(drawn)} themes, {len(set(drawn.values()))} different icons")
         pill = {}
         for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
             app.theme_var.set(app._theme_label(key))
