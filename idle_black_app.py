@@ -574,9 +574,16 @@ def find_we_dir(custom=""):
 
 
 def we_exe(we_dir):
-    for name in ("wallpaper64.exe", "wallpaper32.exe"):
+    """The Wallpaper Engine program to ask: the one matching the instance that is running now first, if there is
+    one, then the other. Wallpaper Engine's own notes say to send the command to the program that matches the
+    running instance, and asking the other one is a question mark this app would rather not carry."""
+    running = running_exe_names()
+    order = [n for n in ("wallpaper64.exe", "wallpaper32.exe") if n in running]
+    order += [n for n in ("wallpaper64.exe", "wallpaper32.exe") if n not in order]
+    for name in order:
         if (we_dir / name).exists():
             return we_dir / name
+    return None
 
 
 def write_png(path, w=160, h=90):
@@ -946,6 +953,22 @@ PATTERN_COLORS = {"white": "#ffffff", "grey": "#808080", "black": "#000000"}
 def test_pattern_plan():
     """What 'Check my panel for burn-in' shows, in order: [(colour, seconds), ...]."""
     return list(TEST_PATTERN)
+
+
+# The greyscale banding check: uniform grey fields from dark to light, a few seconds each. WOLED panels can show
+# faint horizontal bands or patches in such a field; the others usually do not, but looking costs nothing.
+GREY_PATTERN = ((0.04, 2.0), (0.10, 2.0), (0.20, 2.0), (0.35, 2.0), (0.55, 2.0), (0.75, 2.0), (0.92, 2.0))
+
+
+def grey_pattern_plan():
+    """What 'Check for greyscale banding' shows, in order: [(grey level 0-1, seconds), ...]."""
+    return list(GREY_PATTERN)
+
+
+def level_to_grey(level):
+    """A grey level between 0 and 1 as the #rrggbb a window can be set to."""
+    step = max(0, min(255, int(round(level * 255))))
+    return f"#{step:02x}{step:02x}{step:02x}"
 
 
 def screen_number_plans():
@@ -2331,7 +2354,7 @@ def clean_panel_overrides(raw):
     clean = {}
     if isinstance(raw, dict):
         for key, value in raw.items():
-            if isinstance(key, str) and value in ("oled", "lcd"):
+            if isinstance(key, str) and value in ("oled", "woled", "qd-oled", "lcd"):
                 clean[key[:24]] = value
     return clean
 
@@ -2356,8 +2379,9 @@ def panel_summary(displays, settings):
     Details page, so a question like 'is it really detecting the panels?' can be answered from what's on screen."""
     if not displays:
         return "nothing has reported to Windows yet"
-    words = {"oled": "OLED", "lcd": "LCD", "unknown": "not sure"}
-    label = {"oled": "an OLED", "lcd": "an LCD", "unknown": "not sure what it is"}
+    words = {"oled": "OLED", "woled": "WOLED", "qd-oled": "QD-OLED", "lcd": "LCD", "unknown": "not sure"}
+    label = {"oled": "an OLED", "woled": "a WOLED", "qd-oled": "a QD-OLED", "lcd": "an LCD",
+             "unknown": "not sure what it is"}
     parts = []
     for info in displays:
         verdict = panel_verdict(info, info.get("name", ""), panel_mode(settings, info))
@@ -2395,20 +2419,59 @@ def detect_panel(info, model_text=""):
     return "unknown", "it isn't in my list of OLED models and its data doesn't say"
 
 
+# Which kind of OLED a model is, but only where the maker's own sheet says so: model word -> (kind, where it is
+# written down). Kept short on purpose - a wrong panel type is worse than none - so a model only sits here when its
+# maker states it (ASUS's spec sheets and press notes, Dell's Alienware sheets). A matched word must be a whole word
+# of the model, so XG27AQDM does not steal XG27AQDMG's answer. Everything else stays 'an OLED', and the app says it
+# will not guess which kind it is.
+PANEL_KINDS = (
+    ("XG27ACDMS", "qd-oled", "ASUS's spec sheet for this model"),
+    ("XG27AQDMES", "qd-oled", "ASUS's spec sheet for this model"),
+    ("XG27AQDMG", "woled", "ASUS's spec sheet for this model"),
+    ("XG27AQDMGR", "woled", "ASUS's spec sheet for this model"),
+    ("XG27AQDM", "woled", "ASUS's spec sheet for this model"),
+    ("PG27AQDM", "woled", "ASUS's spec sheet for this model"),
+    ("AW3423DW", "qd-oled", "Dell's own sheet for this model"),
+    ("AW3423DWF", "qd-oled", "Dell's own sheet for this model"),
+    ("AW3423DF", "qd-oled", "Dell's own sheet for this model"),
+    ("AW3225QF", "qd-oled", "Dell's own sheet for this model"),
+    ("AW2725DF", "qd-oled", "Dell's own sheet for this model"),
+)
+
+
+def panel_kind(model_text):
+    """('woled'|'qd-oled'|'', where it is written down) for one model number, from PANEL_KINDS and nothing else."""
+    words = {_norm(w) for w in re.findall(r"[A-Za-z0-9]+", str(model_text))}
+    for fragment, kind, source in PANEL_KINDS:
+        if _norm(fragment) in words:
+            return kind, source
+    return "", ""
+
+
+def kind_words(kind):
+    """The kind of OLED in the words a person reads, or '' for the kinds that are not OLED."""
+    return {"woled": "WOLED", "qd-oled": "QD-OLED"}.get(kind, "")
+
+
 def panel_verdict(info, model_text="", mode="auto"):
     """One monitor, judged: what this app will treat it as, what Windows' data actually says, whether your own
     answer overrode that, and whether to show it the brand's OLED care steps."""
     detected, detected_why = detect_panel(info, model_text)
-    mode = mode if mode in ("oled", "lcd") else "auto"
+    if detected == "oled":  # which kind of OLED, if the maker's own sheet says so and no further
+        kind_of, source = panel_kind(model_text or info.get("name", ""))
+        if kind_of:
+            detected_why = f"{detected_why} - and {source} names it a {kind_words(kind_of)}"
+            detected = kind_of
+    mode = mode if mode in ("oled", "woled", "qd-oled", "lcd") else "auto"
     kind = mode if mode != "auto" else detected
     forced = mode != "auto" and detected != "unknown" and mode != detected
-    label = {"oled": "an OLED", "lcd": "an LCD"}
+    label = {"oled": "an OLED", "woled": "a WOLED", "qd-oled": "a QD-OLED", "lcd": "an LCD"}
     why = detected_why
     if forced:  # your answer wins, but the app says what it could read
         why = f"you said it is {label[mode]}, and this app follows you, although its data says {label[detected]}"
     return {"kind": kind, "detected": detected, "detected_why": detected_why, "why": why, "mode": mode,
             "forced": forced, "brand": info.get("brand", ""),
-            "wants_care": kind == "oled" or (kind == "unknown" and mode != "lcd")}
+            "wants_care": kind in ("oled", "woled", "qd-oled") or (kind == "unknown" and mode != "lcd")}
 
 
 def sensor_status(brand, model_text):
@@ -2526,15 +2589,23 @@ def build_display_report(displays, settings, taskbar_autohide, screen_count, mod
                          f"{nits_text(info.get('hdr_max'))} nits")
         if is_typed and _norm(model_text) != _norm(info.get("name", "")):
             lines.append(f"  Model number you typed for this screen: {model_text}")
-        label = {"oled": "OLED - can suffer burn-in", "lcd": "LCD - doesn't suffer burn-in",
+        label = {"oled": "OLED - can suffer burn-in", "woled": "WOLED - an OLED, can suffer burn-in",
+                 "qd-oled": "QD-OLED - an OLED, can suffer burn-in", "lcd": "LCD - doesn't suffer burn-in",
                  "unknown": "can't tell from its data - most screens are LCD"}[verdict["kind"]]
         lines.append(f"  Screen type: {label} ({verdict['why']})")
+        if verdict["detected"] == "oled":
+            lines.append("  Whether it is WOLED or QD-OLED this app will not guess - tell it in 'Its panel is' "
+                         "above and the care advice sharpens.")
+        elif verdict["detected"] == "woled":
+            lines.append("  WOLED panels can show faint horizontal bands or patches in grey fields - the Screens "
+                         "tab's 'Check for greyscale banding' shows them.")
         lines.append("")
     kinds = {p[3]["kind"] for p in panels}
+    oled_family = kinds & {"oled", "woled", "qd-oled"}
     care = [p for p in panels if p[3]["wants_care"]]
     quiet = [f"Display {p[0]}" for p in panels if not p[3]["wants_care"]]
     guide_shown = set()
-    if "oled" in kinds:
+    if oled_family:
         lines += ["BURN-IN: OLED screens can keep a faint ghost of things that stay on screen for hours, such as the "
                   "taskbar, icons and window frames. Keeping the screen black while you're away, and hiding static "
                   "parts while you're there, is the best protection.", "",
@@ -2560,7 +2631,7 @@ def build_display_report(displays, settings, taskbar_autohide, screen_count, mod
         brand = info.get("brand", "")
         if brand in guide_shown or not verdict["wants_care"]:
             continue
-        guide = osd_lines(brand, confirmed=(verdict["kind"] == "oled"))
+        guide = osd_lines(brand, confirmed=verdict["kind"] in ("oled", "woled", "qd-oled"))
         if guide:
             lines += guide
             guide_shown.add(brand)
@@ -2905,6 +2976,7 @@ class App:
         self._health = ["Health check not run yet - press 'Run health check'."]
         self._health_done = False
         self._health_running = False
+        self._last_health = time.monotonic()  # when it last ran: a [FAIL] taken at start must not stick all session
         self._warn_visible = False
         self._wp_queries = 0           # how many times Wallpaper Engine was asked what it shows (see Details)
         self._wp_last_query = "never"
@@ -2917,6 +2989,9 @@ class App:
         self._showing_saved_model = False  # true while the box is filled from settings, not from your typing
         self._pattern = False          # the burn-in test pattern is covering a screen right now
         self._pattern_win = None       # the window it is drawn in
+        self._pattern_plan = []        # the colours and seconds it is working through
+        self._pattern_btn = None       # the button that started it, so it can say 'Stop' and then itself
+        self._pattern_btn_text = ""    # what that button says when it is not stopping anything
         self._number_windows = []      # the 'which screen is which' windows
         root.title("OLED Screensaver")
         root.resizable(True, True)
@@ -2982,7 +3057,8 @@ class App:
         self.details_btn.pack(side="right")
         self.warn_label = tk.Label(header, text="!  Problem - see Details", bg=t["bg"], fg=t["bad"],
                                    font=self._font_for(10, bold=True), cursor="hand2")
-        self.warn_label.pack(side="right", padx=(0, 14))
+        # not packed here: update_warning packs it only while something is wrong, and a label packed at build
+        # time and never unpacked is a problem report that cries wolf all session
         self.warn_label._bd_role = "bad"
         self.warn_label.bind("<Button-1>", lambda e: self.show_details())  # only shown when something is wrong
         self.title_label = tk.Label(header, text="OLED Screensaver", bg=t["bg"], fg=t["fg"],
@@ -3203,7 +3279,8 @@ class App:
         row = self.row(card)
         row.pack(fill="x", pady=(8, 0))
         self.label(row, "Its panel is:").pack(side="left")
-        self.panel_modes = [("auto", "Work it out from the monitor"), ("oled", "OLED or QD-OLED"),
+        self.panel_modes = [("auto", "Work it out from the monitor"), ("woled", "WOLED"),
+                            ("qd-oled", "QD-OLED"), ("oled", "OLED, don't know which"),
                             ("lcd", "LCD (IPS, VA or TN)")]
         self.panel_var = tk.StringVar(value=self.panel_modes[0][1])
         panel_combo = self.combo_for(row, self.panel_var, [label for _, label in self.panel_modes],
@@ -3243,16 +3320,20 @@ class App:
                                                                                      pady=(self.pixels(4), 0))
         self.rest_note = self.label(card, "", muted=True)
         self.rest_note.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
-        self.pattern_btn = self.button(card, "Check my panel for burn-in", self.run_test_pattern)
+        self.pattern_btn = self.button(card, "Check my panel for burn-in", self.start_burn_in)
         self.pattern_btn.pack(anchor="w", pady=(self.pixels(4), 0))
+        self.banding_btn = self.button(card, "Check for greyscale banding", self.start_banding)
+        self.banding_btn.pack(anchor="w", pady=(self.pixels(4), 0))
         self.button(card, "Reset lit hours", self.reset_rest_hours).pack(anchor="w", pady=(self.pixels(4), 0))
         self.why(card, f"OLED panels can hold a faint image if the same things stay on screen for days. Most "
                        f"monitors run a 'pixel clean' or 'panel refresh' cycle from their own menu - your manual "
                        f"says when and how. This app counts how long each screen has been lit and says something "
                        f"at {REST_REMINDER_HOURS} hours. 'Check my panel for burn-in' covers the chosen screen "
                        f"with white, then grey, then black for three seconds each: dark spots show on white, "
-                       f"uneven patches on grey, and spots stuck bright on black. It is a look, not a fix - the "
-                       f"monitor's own cycle is the fix.")
+                       f"uneven patches on grey, and spots stuck bright on black. 'Check for greyscale banding' "
+                       f"shows grey fields from dark to light: on a WOLED, faint horizontal bands or patches in "
+                       f"them are the banding to look for. Both are a look, not a fix - the monitor's own cycle "
+                       f"is the fix.")
         self.refresh_display_choices()
 
         card = self.card(display_tab, "Resolution and refresh",
@@ -4000,7 +4081,8 @@ class App:
             saved_line = (f"{choice['title']}  ({choice['file']})"
                           if self.s["restore_mode"] == "fixed" and choice else "Automatic")
             lines += ["Saved in this app as the wallpaper to go back to: " + saved_line,
-                      "Wallpaper Engine reports it is showing (main screen): " + str(self._wp_now or "(no answer yet)"),
+                      "Wallpaper Engine reports it is showing (main screen): "
+                      + str(self._wp_now or "(no answer - reading Wallpaper Engine's config.json instead)"),
                       f"Times Wallpaper Engine was asked: {self._wp_queries} (last at {self._wp_last_query})",
                       "", "Will restore:",
                       json.dumps(self.apply_restore_choice(self.wallpaper_before(LOOKBACK_SECONDS)))]
@@ -4852,6 +4934,7 @@ class App:
         if self._health_running:
             return
         self._health_running = True
+        self._last_health = time.monotonic()
         self._health = ["Running health check..."]
         threading.Thread(target=self._health_worker, daemon=True).start()
 
@@ -4883,6 +4966,11 @@ class App:
             current = get_current_wallpaper(exe)
             if current:
                 add("OK", f"Wallpaper Engine answers commands (main screen: {wallpaper_title(we, current)})")
+            elif running:
+                add("WARN", "Wallpaper Engine is running but did not answer getWallpaper. On some builds that "
+                            "answer is not handed to a program that asks at all - Wallpaper Engine's own notes "
+                            "say so - so this app reads config.json instead, which can lag behind what is "
+                            "showing")
             else:
                 add("WARN", "Wallpaper Engine didn't answer. If it runs as administrator, a normal app can't "
                             "control it")
@@ -4969,6 +5057,8 @@ class App:
         if time.monotonic() - self._last_startup_check > 20:  # a registry read, so not every second
             self._last_startup_check = time.monotonic()
             self.refresh_startup_note()
+        if not self._health_running and time.monotonic() - self._last_health >= 120:
+            self.run_health_check()  # so a [FAIL] taken while Wallpaper Engine was still starting stops saying so
         self.refresh_tray()  # cheap: it does nothing unless the state, the theme or a tick has actually moved
         self.update_warning()
 
@@ -5026,7 +5116,7 @@ class App:
     def update_warning(self):
         bad = ERROR_COUNT > 0 or any(line.startswith("[FAIL]") for line in self._health)
         if bad and not self._warn_visible:
-            self.warn_label.pack(side="right", padx=6)
+            self.warn_label.pack(side="right", padx=(0, 14))
             self._warn_visible = True
         elif not bad and self._warn_visible:
             self.warn_label.pack_forget()
@@ -5159,7 +5249,8 @@ class App:
             self.panel_note.configure(text="Windows hasn't told this app about any monitor yet - press Detect again.")
             return
         verdict = panel_verdict(info, self.display_model_var.get().strip() or info.get("name", ""), key)
-        words = {"oled": "an OLED", "lcd": "an LCD", "unknown": "nothing yet"}
+        words = {"oled": "an OLED", "woled": "a WOLED", "qd-oled": "a QD-OLED", "lcd": "an LCD",
+                 "unknown": "nothing yet"}
         text = (f"What this app reads in {display_title(info)}: {words[verdict['detected']]} - {verdict['detected_why']}.")
         if verdict["forced"]:
             text += f" You told it otherwise, so it uses {words[verdict['kind']]} for this screen."
@@ -5243,13 +5334,31 @@ class App:
                 pass
         self._number_windows = []
 
-    def run_test_pattern(self):
-        """Cover the chosen screen with the burn-in check - white, then grey, then black - or stop it if it is
-        already running. Asked first, because a screen going white without warning startles anyone who did not
-        ask for it."""
+    def start_burn_in(self):
+        """The burn-in check: white, then grey, then black, to look for spots."""
+        self._pattern_btn, self._pattern_btn_text = self.pattern_btn, "Check my panel for burn-in"
+        self.run_test_pattern([(PATTERN_COLORS[name], seconds) for name, seconds in test_pattern_plan()],
+                              "burn-in check",
+                              "Cover the screen with white, then grey, then black, three seconds each, to look "
+                              "for burn-in?\n\nDark spots show on white, uneven patches on grey, and spots stuck "
+                              "bright on black. This is a look, not a fix - the monitor's own pixel-clean cycle "
+                              "is the fix.")
+
+    def start_banding(self):
+        """The greyscale banding check: grey fields from dark to light, to look for bands on a WOLED."""
+        self._pattern_btn, self._pattern_btn_text = self.banding_btn, "Check for greyscale banding"
+        self.run_test_pattern([(level_to_grey(level), seconds) for level, seconds in grey_pattern_plan()],
+                              "banding check",
+                              "Cover the screen with grey fields from dark to light, two seconds each, to look "
+                              "for banding?\n\nOn a WOLED, faint horizontal bands or patches in those fields are "
+                              "the banding to look for. This is a look, not a fix.")
+
+    def run_test_pattern(self, plan, what, question):
+        """Cover the chosen screen with a test pattern - or stop it if it is already running. Asked first,
+        because a screen going white without warning startles anyone who did not ask for it."""
         if self._pattern:
             self.cancel_test_pattern()
-            self.set_status("Burn-in check stopped.")
+            self.set_status(f"{what.capitalize()} stopped.")
             return
         info = self._target_display()
         device = info.get("gdi", "") if info else ""
@@ -5260,41 +5369,37 @@ class App:
         if mon is None:
             self.set_status("Windows hasn't told this app about any screen yet - press Detect again.")
             return
-        if not messagebox.askyesno(APP_NAME, "Cover the screen with white, then grey, then black, three seconds "
-                                             "each, to look for burn-in?\n\nDark spots show on white, uneven "
-                                             "patches on grey, and spots stuck bright on black. This is a look, "
-                                             "not a fix - the monitor's own pixel-clean cycle is the fix. Press "
-                                             "the button again to stop."):
+        if not messagebox.askyesno(APP_NAME, question + " Press the button again to stop."):
             return
         try:
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
             win.attributes("-topmost", True)
-            win.configure(bg=PATTERN_COLORS[test_pattern_plan()[0][0]])
+            win.configure(bg=plan[0][0])
             win.geometry(f"{mon['w']}x{mon['h']}+{mon['x']}+{mon['y']}")
         except Exception:
-            log_error("starting the burn-in check")
+            log_error(f"starting the {what}")
             return
         self._pattern = True
         self._pattern_win = win
+        self._pattern_plan = plan
         self._pattern_idx = 0
-        self.pattern_btn.config(text="Stop the burn-in check")
-        self.set_status("Burn-in check running - the screen cycles white, grey, black.")
+        self._pattern_btn.config(text=f"Stop the {what}")
+        self.set_status(f"{what.capitalize()} running - watch the screen.")
         self._pattern_step()
 
     def _pattern_step(self):
         if not self._pattern or self._pattern_win is None:
             return
-        plan = test_pattern_plan()
-        color, seconds = plan[self._pattern_idx]
+        color, seconds = self._pattern_plan[self._pattern_idx]
         try:
-            self._pattern_win.configure(bg=PATTERN_COLORS[color])
+            self._pattern_win.configure(bg=color)
         except tk.TclError:  # the window has gone: the app is closing, or the screen changed under it
             self.cancel_test_pattern()
             return
         self._pattern_idx += 1
         wait = int(seconds * 1000)
-        if self._pattern_idx >= len(plan):
+        if self._pattern_idx >= len(self._pattern_plan):
             self.root.after(wait, self.cancel_test_pattern)
         else:
             self.root.after(wait, self._pattern_step)
@@ -5307,7 +5412,9 @@ class App:
                 win.destroy()
             except tk.TclError:
                 pass
-        self.pattern_btn.config(text="Check my panel for burn-in")
+        if self._pattern_btn is not None:
+            self._pattern_btn.config(text=self._pattern_btn_text)
+            self._pattern_btn = None
 
     def refresh_screen_status(self):
         """The pixel-care line under the advice buttons: how long the chosen screen has been lit, and whether it

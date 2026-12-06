@@ -13,6 +13,14 @@ right, the split between those builds is not.
 
 ### Added
 
+- **It names the kind of OLED a screen is, where the maker's own sheet does.** A short table of models whose
+  makers state the panel - ASUS's spec sheets and press notes, Dell's Alienware sheets - says WOLED or QD-OLED
+  with the source written out; a matched word must be a whole word of the model, so one model cannot steal
+  another's answer. A model nothing names stays 'an OLED', the report says the app will not guess which kind it
+  is, and **Its panel is** now offers WOLED and QD-OLED answers of its own, kept per screen like the rest.
+- **A greyscale banding test for WOLED panels.** **Check for greyscale banding** covers the chosen screen with
+  grey fields from dark to light, two seconds each: on a WOLED, faint horizontal bands or patches in those
+  fields are the banding to look for. It shares the burn-in check's window and its ask-first rule.
 - **The Screens tab can look after the panel itself.** It counts how long each screen has been lit and says
   something at 250 hours, so the monitor's own pixel-clean cycle does not slip past unnoticed; **Reset lit hours**
   clears the count once the cycle has run. **Check my panel for burn-in** covers the chosen screen with white, grey
@@ -25,6 +33,20 @@ right, the split between those builds is not.
   screen is running at right now, against the most Windows can drive it at. The ceilings come from Windows' own
   list of modes for the screen, not from the monitor's data - one real OLED here does not even list its own
   resolution, so its data cannot be trusted for this.
+
+### Changed
+
+- **Wallpaper Engine's silence is reported as what it is.** Its `getWallpaper` answer is not handed to a program
+  that asks on some builds - its own developers say so in public - so the health check now says that, and that the
+  app falls back to `config.json` which can lag, instead of implying the app is broken. The program asked is the
+  one matching the instance that is running, as Wallpaper Engine's own notes say. And the health check runs again
+  every two minutes, so a problem taken while Wallpaper Engine was still starting stops saying so.
+
+### Fixed
+
+- **The header no longer cries problem when nothing is wrong.** The red pill was packed when the window was built
+  and only unpacked after a problem had come and gone, so on a healthy session it stayed lit all session. It is
+  packed only while something is actually wrong now, and the self-test checks that it stays out of the way.
 
 ---
 

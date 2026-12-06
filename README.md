@@ -26,8 +26,12 @@ press a key. Nothing about Windows' own screensaver is touched.
   been spent black versus on.
 - **Counts the hours each screen has been lit**, and says something at 250 hours so its pixel-clean cycle does not
   slip past unnoticed - **Reset lit hours** clears the count once the cycle has run. **Check my panel for burn-in**
-  covers the chosen screen with white, grey and black for three seconds each, to look for spots; it is a look, not
-  a fix, and the monitor's own cycle is the fix.
+  covers the chosen screen with white, grey and black for three seconds each, to look for spots; **Check for
+  greyscale banding** shows grey fields from dark to light, where a WOLED shows faint horizontal bands or patches.
+  Both are a look, not a fix, and the monitor's own cycle is the fix.
+- **Names the kind of OLED where the maker does.** Where a model's own spec sheet says WOLED or QD-OLED - ASUS's and
+  Dell's sheets, matched word for word - the app says so and writes down where it read it; where nothing says, it
+  calls it an OLED and says it will not guess, and **Its panel is** lets you tell it per screen.
 - **Says which screen is which, and how it is being driven.** **Show screen numbers** puts each screen's Windows
   number on that screen for a few seconds, so the drop-downs can be matched to the real screens. The **Resolution
   and refresh** card says what Windows is really running the chosen screen at, against the most it can do - worked

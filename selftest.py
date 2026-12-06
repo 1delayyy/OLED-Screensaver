@@ -898,6 +898,8 @@ def main():
               any("Panels:" in line for line in health))
         check("the health check says what Windows' own screensaver is doing",
               any("Windows' own screensaver" in line for line in health))
+        check("the header does not cry problem while nothing is wrong", not app.warn_label.winfo_ismapped(),
+              "the red pill is on the header")
         state = module.windows_screensaver()
         check("this app can read Windows' own screensaver setting", isinstance(state["runs"], bool),
               f"runs={state['runs']} chosen={state['chosen']} {state['name']!r} after {state['minutes']} min")
@@ -943,6 +945,23 @@ def main():
         check("the burn-in check is white, then grey, then black, each for a few seconds",
               [colour for colour, _ in plan] == ["white", "grey", "black"] and all(seconds > 0 for _, seconds in plan)
               and all(colour in module.PATTERN_COLORS for colour, _ in plan), str(plan))
+        grey = module.grey_pattern_plan()
+        check("the banding test walks grey fields from dark to light, and its greys are real greys",
+              all(0 < level < 1 for level, _ in grey)
+              and all(a < b for (a, _), (b, _) in zip(grey, grey[1:]))
+              and all(seconds > 0 for _, seconds in grey)
+              and all(re.fullmatch(r"#[0-9a-f]{6}", module.level_to_grey(level)) for level, _ in grey),
+              f"{len(grey)} fields, {module.level_to_grey(grey[0][0])} to {module.level_to_grey(grey[-1][0])}")
+        check("a model the maker's sheet names is called the kind of OLED it is, and one it does not name is not "
+              "guessed",
+              module.panel_verdict({"brand": "ASUS", "name": "XG27ACDMS"}, "XG27ACDMS")["detected"] == "qd-oled"
+              and module.panel_verdict({"brand": "ASUS", "name": "XG27AQDMG"}, "XG27AQDMG")["detected"] == "woled"
+              and module.panel_verdict({"brand": "", "name": "ZZZ", "hdr_min": 0.0005},
+                                       "ZZZ")["detected"] == "oled",
+              "XG27ACDMS / XG27AQDMG / an OLED with no kind named")
+        check("the panel answer can say WOLED or QD-OLED",
+              {"woled", "qd-oled"} <= {key for key, _ in app.panel_modes},
+              ", ".join(key for key, _ in app.panel_modes))
         mons = module.list_monitors()
         plans = module.screen_number_plans()
         check("every screen has a place for its number to land, before anything is shown",
@@ -958,8 +977,8 @@ def main():
         app.on_tab_changed()
         settle(root)
         words = button_words(app._pages["Screens"][1])
-        missing = [w for w in ("Show screen numbers", "Check my panel for burn-in", "Reset lit hours",
-                               "Open display settings") if w not in words]
+        missing = [w for w in ("Show screen numbers", "Check my panel for burn-in", "Check for greyscale banding",
+                               "Reset lit hours", "Open display settings") if w not in words]
         check("the Screens tab offers all four new buttons, and the test has not pressed any of them",
               not missing, ", ".join(missing) or f"{len(words)} buttons on the page")
         if app._target_display():
