@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -826,6 +827,68 @@ def main():
         app.refresh_we_get_button()
         check("the app offers to get Wallpaper Engine exactly while it cannot find one",
               offered and quiet, f"offered={offered}, quiet={quiet}")
+        keep_pad = module.gamepad_active
+        try:
+            module.gamepad_active = lambda: True
+            pad_idle = module.away_seconds()
+            module.gamepad_active = lambda: False
+            plain_idle = module.away_seconds()
+        finally:
+            module.gamepad_active = keep_pad
+        check("a gamepad in use counts as being home: the idle clock says zero",
+              pad_idle == 0.0 and abs(plain_idle - module.idle_seconds()) < 2,
+              f"pad={pad_idle}, plain={plain_idle}")
+        check("a stick's resting place is learned, held while it moves, and followed when it sits still",
+              module._stick_busy((1000, 0, 0, 0), None) == (False, (1000, 0, 0, 0))
+              and module._stick_busy((9000, 0, 0, 0), (1000, 0, 0, 0)) == (True, (1000, 0, 0, 0))
+              and module._stick_busy((1200, 0, 0, 0), (1000, 0, 0, 0)) == (False, (1200, 0, 0, 0)))
+        check("the gamepad probe answers without raising, even with no pad here",
+              isinstance(module.gamepad_active(), bool))
+        if app._displays:
+            sig = module.display_signature(app._displays[0])
+            app.stats.setdefault("rest", {})[sig] = float(module.REST_REMINDER_HOURS + 50)
+            app.stats.setdefault("reminded", {})[sig] = 0.0
+            notices = []
+
+            class _QuietTray:  # the real tray draws on its own thread; a notice here is just words to count
+                def notify(self, title, message):
+                    notices.append(title)
+
+            keep_tray = app.tray
+            app.tray = _QuietTray()
+            try:
+                app.remind_pixel_clean()
+                first = len(notices)
+                app.remind_pixel_clean()  # within the week: no second notice
+            finally:
+                app.tray = keep_tray
+                app.stats["rest"].pop(sig, None)
+                app.stats["reminded"].pop(sig, None)
+            check("a screen past its lit-hour guide gets a tray notice, and not a second one within the week",
+                  first == 1 and len(notices) == 1, f"first={first}, then={len(notices)}")
+        stats_backup = module.STATS_FILE.read_bytes() if module.STATS_FILE.exists() else None
+        try:
+            module.STATS_FILE.write_text(json.dumps({"days": {"2026-12-06": {"on": 60, "black": 0}},
+                                                     "rest": {"SIG": 12.5}}), encoding="utf-8")
+            loaded = module.load_stats()
+            check("older stats files gain the reminder memory without losing what they held",
+                  loaded.get("reminded") == {} and loaded.get("rest") == {"SIG": 12.5}
+                  and loaded["days"]["2026-12-06"]["on"] == 60)
+        finally:
+            if stats_backup is None:
+                module.STATS_FILE.unlink(missing_ok=True)
+            else:
+                module.STATS_FILE.write_bytes(stats_backup)
+        copy_dir = Path(tempfile.mkdtemp(prefix="oled-logcopy-"))
+        try:
+            wrote = module.save_log_copy(copy_dir)
+            check("the log's dated copy is written where help is asked for, and matches the log",
+                  wrote.exists() and wrote.name.startswith("oled-screensaver-log-")
+                  and wrote.read_bytes() == module.LOG_FILE.read_bytes(), wrote.name)
+        finally:
+            shutil.rmtree(copy_dir, ignore_errors=True)
+        check("the Desktop folder resolves to somewhere real, however OneDrive moved it",
+              module.desktop_folder().is_dir(), str(module.desktop_folder()))
         pill = {}
         for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
             app.theme_var.set(app._theme_label(key))

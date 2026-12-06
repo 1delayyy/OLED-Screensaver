@@ -9,6 +9,25 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Added
+
+- **A gamepad counts as being home.** Windows' own idle clock sees keyboard and mouse only, so a cutscene
+  watched on a controller used to be blacked out mid-scene. The app now polls XInput - a plain DLL call, no COM
+  - and treats a held button, a pulled trigger or a moving stick as someone at the PC. A pad resting tilted on
+  a desk is not taken for play: each stick's resting place is learned, held while it moves, and followed when
+  it sits still.
+- **The pixel-clean reminder reaches the tray.** A screen past its 250 lit hours gets a Windows notification
+  even with the window closed - the reminder the care log had been keeping to itself - and then once a week
+  after, so the cycle is not missed. The spacing is remembered in the stats file: a restart does not re-notify,
+  and 'Reset lit hours' starts the count over.
+- **The log, and a copy for anyone asking for help.** 'Open log' on the App tab (and on Details, as before)
+  opens the log file and leaves a dated copy on the Desktop - finding %APPDATA% should never be the first step
+  of getting help.
+
+---
+
 ## 1.10.4 — 6 December 2026
 
 ### Added

@@ -24,6 +24,8 @@ press a key. Nothing about Windows' own screensaver is touched.
 ### Protection that puts everything back
 
 - **Black screen after you stop**, with a gradual fade option and a schedule.
+- **Counts a gamepad as being home**: Windows' own idle clock sees keyboard and mouse only, so a cutscene
+  watched on a controller no longer ends mid-scene.
 - **Turns the display off** a few minutes after going black, so the panel gets proper rest.
 - **Puts everything back**: your wallpaper, your desktop icons, your taskbar, the windows you had open. A crash
   while black is undone on the next start.
@@ -74,7 +76,8 @@ The pause rules step aside for anything that says somebody is still there:
 ### It checks the panel, and says so
 
 **Counts the hours each screen has been lit**, and says something at 250 hours so its pixel-clean cycle does not
-slip past unnoticed - **Reset lit hours** clears the count once the cycle has run. Three checks look at the panel
+slip past unnoticed - with a tray notice when it does, even with the window closed, and once a week after -
+**Reset lit hours** clears the count once the cycle has run. Three checks look at the panel
 itself:
 
 | Check | Covers the screen with | Looks for |
@@ -165,7 +168,8 @@ separately whether to delete your settings.
 ## If something is not working
 
 Open **Details** at the top right of the window and press **Run health check**: it lists what it found, starting with
-whatever is broken. Picking any tab puts the report away again.
+whatever is broken. Picking any tab puts the report away again. **Open log** - on Details, or on the App tab -
+opens the log file and leaves a dated copy on your Desktop, so there is a file to attach when asking for help.
 
 | What you see | What it usually is |
 | --- | --- |

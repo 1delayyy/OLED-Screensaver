@@ -38,7 +38,7 @@ except Exception:
     pystray = Image = ImageDraw = None  # no tray icon, and make_tray_image knows not to try drawing one
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.10.4"
+APP_VERSION = "1.10.5"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -100,6 +100,41 @@ def log(msg):
             fh.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + msg + "\n")
     except OSError:
         pass
+
+
+def desktop_folder():
+    """Where the Desktop actually is: the registry value wins, because it survives OneDrive and a moved
+    profile; the usual place is the fallback."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+            value, _ = winreg.QueryValueEx(key, "Desktop")
+        path = Path(os.path.expandvars(str(value)))
+        if str(path).strip():
+            return path
+    except OSError:
+        pass
+    return Path.home() / "Desktop"
+
+
+def save_log_copy(dest=None):
+    """A dated copy of the log file, so the person asking for help has a file to attach without being told to
+    find %APPDATA% first. Returns where it was written; falls back to the app's own folder when the Desktop
+    cannot be written to."""
+    if not LOG_FILE.exists():
+        LOG_FILE.write_text("", encoding="utf-8")
+    name = f"oled-screensaver-log-{time.strftime('%Y-%m-%d %H-%M-%S')}.log"
+    for folder in (dest, desktop_folder(), APP_DIR):
+        if folder is None:
+            continue
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            copy = folder / name
+            shutil.copyfile(LOG_FILE, copy)
+            return copy
+        except OSError:
+            continue
+    raise OSError("nowhere to write the log copy")
 
 
 def log_error(where):
@@ -340,6 +375,85 @@ def idle_seconds():
     ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
     now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
     return ((now - info.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+# ---------- the gamepad: input Windows' own idle clock does not see ----------
+# GetLastInputInfo covers keyboard and mouse only, so a controller in use looks like nobody home - a cutscene
+# watched on a pad ended mid-scene. XInput is a plain DLL call, no COM, so polling it every tick is safe; if
+# the DLL is not there (very old Windows without DirectX) the whole section quietly goes away and the mouse
+# and keyboard still work.
+
+class XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [("wButtons", wintypes.WORD),
+                ("bLeftTrigger", wintypes.BYTE),
+                ("bRightTrigger", wintypes.BYTE),
+                ("sThumbLX", wintypes.SHORT),
+                ("sThumbLY", wintypes.SHORT),
+                ("sThumbRX", wintypes.SHORT),
+                ("sThumbRY", wintypes.SHORT)]
+
+
+class XINPUT_STATE(ctypes.Structure):
+    _fields_ = [("dwPacketNumber", wintypes.DWORD), ("Gamepad", XINPUT_GAMEPAD)]
+
+
+GAMEPAD_STICK_RANGE = 4000  # about 12% of a stick's 32767: beyond it is a move, under it is noise
+GAMEPAD_TRIGGER_RANGE = 40  # out of 255: a hand resting near a trigger is not playing
+_xinput_dll = None
+_xinput_tried = False
+_stick_rest = {}  # slot -> where each stick last sat still, so a pad leaning on something is not play
+
+
+def _xinput():
+    global _xinput_dll, _xinput_tried
+    if not _xinput_tried:
+        _xinput_tried = True
+        for name in ("xinput1_4.dll", "xinput1_3.dll"):
+            try:
+                _xinput_dll = ctypes.WinDLL(name)
+                break
+            except OSError:
+                continue
+    return _xinput_dll
+
+
+def _stick_busy(sticks, rest):
+    """A stick away from where it last sat still is someone working it. Sitting still, the resting place drifts
+    with it, so a pad resting tilted on a desk is not taken for play; away from it, the old resting place is
+    kept, so holding a stick keeps counting. Returns (busy, the new resting place)."""
+    if rest is None:
+        return False, sticks
+    moved = any(abs(v - b) > GAMEPAD_STICK_RANGE for v, b in zip(sticks, rest))
+    return moved, (rest if moved else sticks)
+
+
+def gamepad_active():
+    """True if a controller is being worked right now: a button held, a trigger pulled, or a stick moved from
+    where it last sat still."""
+    dll = _xinput()
+    if dll is None:
+        return False
+    try:
+        state = XINPUT_STATE()
+        for slot in range(4):
+            if dll.XInputGetState(slot, ctypes.byref(state)) != 0:  # 0 is ERROR_SUCCESS
+                continue
+            pad = state.Gamepad
+            sticks = (pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY)
+            busy, _stick_rest[slot] = _stick_busy(sticks, _stick_rest.get(slot))
+            if busy or pad.wButtons or pad.bLeftTrigger > GAMEPAD_TRIGGER_RANGE \
+                    or pad.bRightTrigger > GAMEPAD_TRIGGER_RANGE:
+                return True
+        return False
+    except Exception:  # a question about a gamepad must never be the reason the app falls over
+        return False
+
+
+def away_seconds():
+    """Seconds since this app last saw anyone at the PC: the mouse, the keyboard - and a gamepad being worked,
+    which Windows' own idle clock does not see."""
+    idle = idle_seconds()
+    return 0.0 if gamepad_active() else idle
 
 
 # ---------- Windows' own screensaver ----------
@@ -969,6 +1083,10 @@ def open_display_settings():
 # How many lit hours before this app suggests running an OLED panel's pixel-clean cycle. A round guide, not a
 # manufacturer's figure: the reminder tells the person to check their own manual, because panels differ.
 REST_REMINDER_HOURS = 250
+
+# How often the tray reminder repeats while a screen stays past its guide: once at the threshold, then weekly.
+# The memory of the last notice lives in the stats file, so a restart does not re-notify.
+REMINDER_SPACING_SECONDS = 7 * 24 * 3600
 
 # The burn-in check, as (colour, seconds): full white to spot dark spots, mid grey to see unevenness, and the
 # primaries to show ghosts of anything static left in one colour. No black field: on an OLED black is the pixels
@@ -1605,10 +1723,12 @@ def load_stats():
         if isinstance(data.get("days"), dict):
             if not isinstance(data.get("rest"), dict):  # older files have no rest hours; start them empty
                 data["rest"] = {}
+            if not isinstance(data.get("reminded"), dict):  # nor the memory of past tray reminders
+                data["reminded"] = {}
             return data
     except (OSError, ValueError, AttributeError):
         pass
-    return {"days": {}, "rest": {}}
+    return {"days": {}, "rest": {}, "reminded": {}}
 
 
 def format_duration(seconds):
@@ -3660,6 +3780,12 @@ class App:
         self.button(row, "Export settings", self.export_settings).pack(side="left")
         self.button(row, "Import settings", self.import_settings).pack(side="left", padx=8)
         self.button(row, "Reset to defaults", self.reset_settings).pack(side="left")
+        log_row = self.row(card)
+        log_row.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.log_btn = self.button(log_row, "Open log", self.open_log)
+        self.log_btn.pack(side="left")
+        self.tip(self.log_btn, "Opens the log file, and leaves a dated copy on your Desktop for anyone asking "
+                               "for help to attach. The log is also under Details, while a problem is being read.")
 
         card = self.card(app_tab, "Updates", column="wide")
         self.update_note = self.label(card, f"You have version {APP_VERSION}.")
@@ -4583,6 +4709,7 @@ class App:
                 for info in self._displays:
                     signature = display_signature(info)
                     rest[signature] = rest.get(signature, 0.0) + dt / 3600.0
+                self.remind_pixel_clean()  # and say so in the tray when a screen passes its guide
         if now - self._last_stat_save >= 60:
             self._last_stat_save = now
             self.save_stats()
@@ -4653,16 +4780,19 @@ class App:
         for old in sorted(days)[:-90]:  # keep about three months
             days.pop(old, None)
         rest = self.stats.setdefault("rest", {})
+        reminded = self.stats.setdefault("reminded", {})
         try:
             STATS_FILE.write_text(json.dumps({"days": {k: {"on": round(v["on"]), "black": round(v["black"])}
                                                        for k, v in days.items()},
-                                              "rest": {k: round(v, 2) for k, v in rest.items()}}), encoding="utf-8")
+                                              "rest": {k: round(v, 2) for k, v in rest.items()},
+                                              "reminded": {k: round(float(v)) for k, v in reminded.items()}}),
+                                  encoding="utf-8")
         except OSError:
             pass
 
     def reset_stats(self):
         if messagebox.askyesno("Reset statistics", "Delete all recorded screen time?"):
-            self.stats = {"days": {}, "rest": {}}
+            self.stats = {"days": {}, "rest": {}, "reminded": {}}
             self._sess = {"on": 0.0, "black": 0.0}
             self.save_stats()
             self.update_stats_view()
@@ -4894,7 +5024,7 @@ class App:
         try:
             seconds = self._int_from(self.fade_secs, 1, 10, self.s["fade_seconds"])
             progress = (time.monotonic() - self._fade_start) / seconds
-            if progress > 0.05 and idle_seconds() < WAKE_THRESHOLD:  # you touched something - stop dimming
+            if progress > 0.05 and away_seconds() < WAKE_THRESHOLD:  # you touched something - stop dimming
                 self.cancel_fade()
                 return
             win.attributes("-alpha", min(1.0, progress))
@@ -5048,6 +5178,29 @@ class App:
                              f"{APP_NAME} - open the app and read What's new, or right-click this icon.")
         except Exception:
             log_error("the update notification")
+
+    def remind_pixel_clean(self):
+        """A tray notice when a screen passes its lit-hour guide, and then once a week after, so the pixel-clean
+        cycle is not missed just because the window is closed - the care log had been keeping the reminder to
+        itself. The spacing is remembered in the stats file: a restart does not re-notify, and 'Reset lit
+        hours' starts the count over."""
+        if not self.tray or not self._displays:
+            return
+        rest = self.stats.setdefault("rest", {})
+        reminded = self.stats.setdefault("reminded", {})
+        now = time.time()
+        for info in self._displays:
+            signature = display_signature(info)
+            hours = rest.get(signature, 0.0)
+            if hours < REST_REMINDER_HOURS or now - reminded.get(signature, 0.0) < REMINDER_SPACING_SECONDS:
+                continue
+            try:
+                self.tray.notify(f"{display_title(info)} is due for a pixel-clean cycle",
+                                 f"{APP_NAME} - lit for {hours:.0f} hours, past the {REST_REMINDER_HOURS}-hour "
+                                 f"guide. Run the cycle your manual describes, then press Reset lit hours.")
+            except Exception:
+                log_error("the pixel-clean reminder")  # a notice the tray cannot show must not stop the count
+            reminded[signature] = now
 
     def release_line(self, release):
         """The quieter line under the headline: when it came out, how big it is, which file, and whether the file
@@ -5783,6 +5936,7 @@ class App:
                                              "Do this after its pixel-clean cycle has run, not before."):
             return
         self.stats.setdefault("rest", {}).pop(display_signature(info), None)
+        self.stats.setdefault("reminded", {}).pop(display_signature(info), None)  # the cycle ran: count again
         self.save_stats()
         self.refresh_screen_status()
 
@@ -5982,12 +6136,18 @@ class App:
         self.root.after(300, self.quit)
 
     def open_log(self):
+        """Show the log, and leave a dated copy where the person asking for help can grab it: finding %APPDATA%
+        should never be the first step of getting help."""
         try:
-            if not LOG_FILE.exists():
-                LOG_FILE.write_text("", encoding="utf-8")
+            copy = save_log_copy()
+        except OSError:
+            copy = None
+        try:
             os.startfile(str(LOG_FILE))  # Windows only
         except (OSError, AttributeError):
             messagebox.showinfo(APP_NAME, f"The log file is here:\n{LOG_FILE}")
+            return
+        self.set_status(f"Log opened - a dated copy is here: {copy}" if copy else "Log opened.")
 
     # ----- transparent taskbar, text size and window size -----
     def on_clear_toggle(self):
@@ -6589,7 +6749,7 @@ class App:
 
     def tick(self):
         try:
-            idle = idle_seconds()
+            idle = away_seconds()  # mouse, keyboard - and a gamepad in use, which Windows' clock does not see
             now = time.monotonic()
             self.record_time(now)
             if QUIT_FLAG.exists():  # the installer / uninstaller asks this copy to close
