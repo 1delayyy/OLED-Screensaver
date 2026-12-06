@@ -69,7 +69,7 @@ DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "taskbar_clear": False, "taskbar_opacity": 0, "ui_scale": 100, "window_size": None,
             "taskbar_fade": False, "taskbar_fade_level": 30,
             "restore_mode": "auto", "restore_choice": None,
-            "fade_enabled": False, "fade_seconds": 3, "call_pause": True,
+            "fade_enabled": False, "fade_seconds": 3, "call_pause": True, "media_pause": True,
             "schedule_enabled": False, "schedule_mode": "different", "schedule_start": "22:00",
             "schedule_end": "07:00", "schedule_minutes": 5, "black_all_screens": False,
             # updates: 'seen' is the newest version already mentioned, 'skipped' one you asked not to be told
@@ -1152,6 +1152,32 @@ def foreground_media():
     return None
 
 
+# ---------- is the PC playing something ----------
+# The honest answer to 'is sound flowing right now' lives in Windows' Core Audio, behind COM calls that misbehave
+# badly enough on some machines (an invalid pointer here, a fault there) that an app which must never crash would
+# have to treat any of it as fatal. So this is the same kind of signal the games and calls already use: a list of
+# known music and video players, matched against what is running. The trade-off is written where people can read
+# it: a player left running but paused counts as busy, the same way a game sitting on its menu does - closing the
+# player is the way to say you are really away.
+
+MEDIA_PLAYERS = {"spotify", "itunes", "apple music", "musicbee", "foobar2000", "aimp", "vlc", "mpv", "mpc-hc",
+                 "mpc-be", "wmplayer", "kodi", "jellyfish-media-player", "tidal", "amazon music", "deezer",
+                 "dopamine", "xmplay64", "foobar", "music", "media player"}
+
+
+def media_app_running():
+    """Name of a music or video player that is running right now, or None."""
+    pids = (wintypes.DWORD * 4096)()
+    needed = wintypes.DWORD()
+    if not psapi.EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(needed)):
+        return None
+    for pid in pids[: needed.value // ctypes.sizeof(wintypes.DWORD)]:
+        name = exe_name(pid).lower() if pid else ""  # the array hands back plain ints, not c objects
+        if name in MEDIA_PLAYERS:
+            return name
+    return None
+
+
 # ---------- themes ----------
 # 'bg' is the window, 'card' the panels settings sit in, 'stroke' their hairline border, 'accent' the one colour
 # used for things you can act on. Every colour the interface uses comes from here, so a theme stays coherent and
@@ -2176,7 +2202,8 @@ GENERIC_OLED_TIPS = [
 
 # What this app can do for an OLED screen.
 RECOMMENDED_OLED = {"enabled": True, "minutes": 2, "hide_icons": True, "taskbar_while_black": True,
-                    "sleep_enabled": True, "sleep_minutes": 10, "auto_pause": True, "call_pause": True}
+                    "sleep_enabled": True, "sleep_minutes": 10, "auto_pause": True, "call_pause": True,
+                    "media_pause": True}
 # The theme is deliberately not in here: every theme but Paper is dark already, so there is nothing to recommend,
 # and snapping someone's chosen colours back to plain grey while they are trying to look after their panel is rude.
 
@@ -2538,7 +2565,8 @@ def recommended_items(settings, taskbar_autohide, screen_count):
              ("Hide the taskbar while black", bool(settings["taskbar_while_black"] or taskbar_autohide)),
              ("Always hide the taskbar (Taskbar & looks tab)", bool(taskbar_autohide)),
              ("Turn the display off after a while (Screensaver tab)", bool(settings["sleep_enabled"])),
-             ("Don't black out during games, videos and calls", bool(settings["auto_pause"] and settings["call_pause"])),
+             ("Don't black out during games, videos, calls or a running media app",
+              bool(settings["auto_pause"] and (settings["call_pause"] or settings["media_pause"]))),
              ("This app is on a dark theme", bool(settings["dark_mode"]))]
     if screen_count > 1:
         items.append(("Black out all screens", bool(settings["black_all_screens"])))
@@ -3154,11 +3182,16 @@ class App:
         self.call_var = tk.BooleanVar(value=self.s["call_pause"])
         self.check(card, "Pause during calls (microphone or camera in use)", self.call_var,
                    self.on_change).pack(anchor="w", pady=(6, 0))
+        self.media_var = tk.BooleanVar(value=self.s["media_pause"])
+        self.check(card, "Hold off while a music or video app is running", self.media_var,
+                   self.on_change).pack(anchor="w", pady=(6, 0))
         self.button(card, "Add programs...", self.edit_programs).pack(
             anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
         self.why(card, "A game or a call is not walking away, and a screen going black in the middle of either is "
                        "worse than no protection at all. What counts as busy: a fullscreen program, a video playing, "
-                       "a microphone or camera in use, or anything you add yourself.")
+                       "a microphone or camera in use, a music or video player running, or anything you add "
+                       "yourself. A player left running but paused counts too, the way a game on its menu does - "
+                       "closing it is the way to say you are really away.")
 
         card = self.card(main_tab, "Fade and schedule",
                          "Both optional.", column=1)
@@ -4021,7 +4054,8 @@ class App:
                       sleep_enabled=self.sleep_on.get(), sleep_minutes=self._sleep_minutes(),
                       taskbar_clear=self.clear_var.get(), taskbar_opacity=int(self.tint.get()),
                       taskbar_fade=self.fade_var.get(), taskbar_fade_level=int(self.fade_level.get()),
-                      call_pause=self.call_var.get(), fade_enabled=self.fade_on.get(),
+                      call_pause=self.call_var.get(), media_pause=self.media_var.get(),
+                      fade_enabled=self.fade_on.get(),
                       fade_seconds=self._int_from(self.fade_secs, 1, 10, self.s["fade_seconds"]),
                       schedule_enabled=self.sched_on.get(), schedule_mode=self._sched_mode_key(),
                       schedule_start=sched_start, schedule_end=sched_end,
@@ -4721,6 +4755,7 @@ class App:
         self.slider.set(s["minutes"])
         self.auto_pause.set(s["auto_pause"])
         self.call_var.set(s["call_pause"])
+        self.media_var.set(s["media_pause"])
         self.fade_on.set(s["fade_enabled"])
         self.fade_secs.set(s["fade_seconds"])
         self.sched_on.set(s["schedule_enabled"])
@@ -6298,6 +6333,10 @@ class App:
         media = foreground_media()
         if media:
             return media
+        if self.s["media_pause"]:
+            player = media_app_running()
+            if player:
+                return f"media app ({player})"
         now = time.monotonic()
         if now - self._scan_time > 5:  # scanning every process is cheap, but not every second
             self._scan_time = now

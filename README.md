@@ -10,7 +10,8 @@ press a key. Nothing about Windows' own screensaver is touched.
 ## What it does
 
 - **Black screen after you stop**, with a gradual fade option, a schedule, and a "pause while I'm busy" rule that
-  notices games, fullscreen video and calls (microphone or camera in use), plus any programs you list yourself.
+  notices games, fullscreen video, calls (microphone or camera in use) and running music or video players, plus any
+  programs you list yourself.
 - **Puts everything back**: your wallpaper, your desktop icons, your taskbar, the windows you had open. A crash
   while black is undone on the next start.
 - **Turns the display off** a few minutes after going black, so the panel gets proper rest.

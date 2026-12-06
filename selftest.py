@@ -764,6 +764,18 @@ def main():
               all(data[:4] == b"\x00\x00\x01\x00" for data in drawn.values())
               and len(set(drawn.values())) == len(drawn),
               f"{len(drawn)} themes, {len(set(drawn.values()))} different icons")
+        keep_media = module.media_app_running
+        try:
+            module.media_app_running = lambda: "spotify"
+            with_player = app.pause_reason()
+            module.media_app_running = lambda: None
+            without_player = app.pause_reason()
+        finally:
+            module.media_app_running = keep_media
+        check("a running media app is a reason to stay out of the way",
+              "spotify" in (with_player or "") and "media app" not in (without_player or ""),
+              f"{with_player} against {without_player}")
+        check("the media-app probe answers without raising", module.media_app_running() in (None, str))
         pill = {}
         for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
             app.theme_var.set(app._theme_label(key))

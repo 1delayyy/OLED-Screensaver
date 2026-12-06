@@ -9,6 +9,19 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Added
+
+- **Holds off while music or video is on.** A new tick, "Hold off while a music or video app is running", joins the
+  pause rules: a known player being up is a reason not to black out, the way a game sitting on its menu already
+  was. The honest answer to "is sound flowing right now" lives in Windows' Core Audio, behind COM calls that
+  misbehave badly enough on some machines that an app which must never crash will not lean on it; the list of
+  players is the same kind of signal the games and calls already use. A player left running but paused counts
+  too - closing it is the way to say you are really away.
+
+---
+
 ## 1.10.1 — 6 December 2026
 
 ### Changed
