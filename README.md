@@ -32,6 +32,12 @@ press a key. Nothing about Windows' own screensaver is touched.
   stays lit against fields it does not match. None of the fields is black: on an OLED black is the pixels
   switched off, and what it would show is caught by the other fields, save the rare pixel stuck lit in every
   subpixel at once. All three are a look, not a fix, and the monitor's own cycle is the fix.
+- **Says what to do when something is really there.** The Screens tab's **If something is found** section
+  deals with burn-in, banding or dead pixels for real: run the pixel-clean cycle first and check again, know which
+  of the three it is and count dead pixels against the maker's published pixel policy, photograph it with the date
+  and the serial, find the receipt and the warranty term, and remember a retailer's return window is usually
+  quicker than an RMA. **Look up warranty and RMA** opens a web search for the maker's own support page for this
+  screen's brand and model, because those pages move and differ by country.
 - **Names the kind of OLED where the maker does.** Where a model's own spec sheet says WOLED or QD-OLED - ASUS's and
   Dell's sheets, matched word for word - the app says so and writes down where it read it; where nothing says, it
   calls it an OLED and says it will not guess, and **Its panel is** lets you tell it per screen.

@@ -2466,6 +2466,14 @@ def kind_words(kind):
     return {"woled": "WOLED", "qd-oled": "QD-OLED"}.get(kind, "")
 
 
+def warranty_search_query(words):
+    """The web search 'Look up warranty and RMA' opens: the maker's own support page for this brand and model. A
+    search is used rather than a saved link because those pages move and differ by country - the search lands on
+    the right one, a saved link lands on a 404."""
+    words = str(words).strip()
+    return f"{words} warranty RMA support" if words else "monitor warranty RMA dead pixels burn-in"
+
+
 def panel_verdict(info, model_text="", mode="auto"):
     """One monitor, judged: what this app will treat it as, what Windows' data actually says, whether your own
     answer overrode that, and whether to show it the brand's OLED care steps."""
@@ -3365,6 +3373,26 @@ class App:
         self.why(card, "These figures come from Windows' own list of modes for the screen, not from the monitor's "
                        "own data - a monitor's data does not always describe what the panel can really do. If "
                        "something here looks wrong, check it against Display settings first.")
+
+        card = self.card(display_tab, "If something is found",
+                         "What to do when burn-in, banding or dead pixels are really there.")
+        self.label(card, "1. Run the monitor's pixel-clean cycle and check again: some retention fades, and what "
+                         "is left is what you would claim.\n"
+                         "2. Know which of the three it is - the checks above say - and count dead pixels if that "
+                         "is it: many makers call a few of them within spec and not covered.\n"
+                         "3. Write it down while you can: photos straight on and at arm's length, the date, the "
+                         "model number and the serial.\n"
+                         "4. Find the receipt and the warranty term. OLED panels are usually two or three years, "
+                         "but the maker's own terms are the final word, and some exclude burn-in as misuse.\n"
+                         "5. Bought from a retailer recently? Inside the return window that is usually quicker "
+                         "than an RMA.", muted=True)
+        self.button(card, "Look up warranty and RMA", self.lookup_warranty).pack(
+            anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.why(card, "The button opens a web search for this screen's brand and model on the maker's own support "
+                       "site, because those pages move and differ by country: a search lands on the right current "
+                       "page, a saved link lands on a 404. Open an RMA from the maker's support page rather than a "
+                       "forum thread - their published pixel policy is what decides a dead-pixel claim, and their "
+                       "warranty terms decide whether burn-in is covered at all.")
 
         # ----- Stats tab -----
         # wide on purpose: the table's last column is mono text, and in a half-width card it wraps under its own
@@ -5584,15 +5612,26 @@ class App:
 
     def lookup_manual(self):
         """Open a web search for this monitor's manual, so you can follow the steps for your exact model."""
+        words = self._brand_model_words()
+        query = (f"{words} user manual OLED care presence proximity sensor" if words.strip()
+                 else "monitor user manual OLED care presence proximity sensor")
+        webbrowser.open("https://www.google.com/search?q=" + quote_plus(query))
+
+    def _brand_model_words(self):
+        """'ASUS XG27ACDMS'-shaped words for the chosen screen: its brand and model number, from the box if you
+        typed one, from its own data if you did not."""
         info = (self._displays[pick_model_target(self._displays, self.s["display_model_target"])]
                 if self._displays else {})
         typed = self.display_model_var.get().strip()
         brand = identify_brand(typed, info.get("brand", "")) if typed else info.get("brand", "")
         model = typed or info.get("name", "")
-        words = model if (not brand or model.upper().startswith(brand.upper())) else f"{brand} {model}"
-        query = (f"{words} user manual OLED care presence proximity sensor" if words.strip()
-                 else "monitor user manual OLED care presence proximity sensor")
-        webbrowser.open("https://www.google.com/search?q=" + quote_plus(query))
+        return model if (not brand or model.upper().startswith(brand.upper())) else f"{brand} {model}"
+
+    def lookup_warranty(self):
+        """Open a web search for this screen's maker's warranty and RMA page: the search lands on the right country
+        and the current page, which a saved link would not."""
+        webbrowser.open("https://www.google.com/search?q="
+                        + quote_plus(warranty_search_query(self._brand_model_words())))
 
     def apply_recommended(self):
         changes = recommended_settings(max(1, len(list_monitors())))

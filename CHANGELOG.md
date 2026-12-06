@@ -24,6 +24,12 @@ right, the split between those builds is not.
   the other fields do not: dead pixels show against any bright one, and a stuck pixel shows against every field
   whose colour it does not match, which with the three primaries up is at least two of them. The one thing black
   alone would catch is a pixel stuck on in every subpixel at once, which is rare enough to not be worth a field.
+- **A section for when a check finds something.** **If something is found** on the Screens tab says what to
+  do about burn-in, banding or dead pixels for real: run the pixel-clean cycle first and check again, know which
+  of the three it is and count dead pixels against the maker's published pixel policy, photograph it with the date
+  and the serial, find the receipt and the warranty term, and remember a retailer's return window is usually
+  quicker than an RMA. **Look up warranty and RMA** opens a web search for the maker's own support page for this
+  screen's brand and model, because those pages move and differ by country - a saved link lands on a 404.
 
 ---
 

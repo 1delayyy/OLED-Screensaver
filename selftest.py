@@ -955,6 +955,10 @@ def main():
               "black" not in {c for c, _ in plan} | {c for c, _ in dead}
               and "black" not in module.PATTERN_COLORS,
               "a black field would turn the pixels off and show nothing the others miss")
+        check("the warranty search names the brand and model, and falls back to a plain one",
+              module.warranty_search_query("ASUS XG27ACDMS") == "ASUS XG27ACDMS warranty RMA support"
+              and "dead pixels" in module.warranty_search_query(""),
+              module.warranty_search_query("ASUS XG27ACDMS"))
         grey = module.grey_pattern_plan()
         check("the banding test walks grey fields from dark to light, and its greys are real greys",
               all(0 < level < 1 for level, _ in grey)
@@ -988,7 +992,8 @@ def main():
         settle(root)
         words = button_words(app._pages["Screens"][1])
         missing = [w for w in ("Show screen numbers", "Check my panel for burn-in", "Check for greyscale banding",
-                               "Look for dead pixels", "Reset lit hours", "Open display settings")
+                               "Look for dead pixels", "Reset lit hours", "Open display settings",
+                               "Look up warranty and RMA")
                    if w not in words]
         check("the Screens tab offers all four new buttons, and the test has not pressed any of them",
               not missing, ", ".join(missing) or f"{len(words)} buttons on the page")
