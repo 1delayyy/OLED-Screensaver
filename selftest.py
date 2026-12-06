@@ -796,6 +796,15 @@ def main():
             check("the care log says the panel's age and how long it has been lit",
                   "months old" in care and "lit" in care, " | ".join(care.splitlines()[:1]))
             app.s["screen_notes"] = {}
+        check("a purchase date written the way a person writes it becomes ISO",
+              module.parse_bought_date("2024-03-15") == "2024-03-15"
+              and module.parse_bought_date("31/12/2024") == "2024-12-31"
+              and module.parse_bought_date("13/6/2024") == "2024-06-13"
+              and module.parse_bought_date("yesterday") is None
+              and module.parse_bought_date("") is None)
+        ambiguous = module.parse_bought_date("6/12/2026")
+        check("an ambiguous slash date follows this PC's own order",
+              ambiguous == ("2026-12-06" if module.short_date_day_first() else "2026-06-12"), ambiguous)
         pill = {}
         for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
             app.theme_var.set(app._theme_label(key))

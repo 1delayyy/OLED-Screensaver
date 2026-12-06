@@ -16,7 +16,9 @@ right, the split between those builds is not.
 - **A panel care log.** The Screens tab's monitor card takes **Bought on** and **Serial number** per screen, and
   the Stats tab's **Panel care log** turns them into one line per screen: what kind of panel it is, how old the
   purchase date says it is, and how long this app has seen it lit, with the 250-hour pixel-clean reminder flagged
-  when it is due. A date that is not a real day is forgotten rather than carried into an age.
+  when it is due. The date is read the way a person writes it - ISO, or the order this PC's Windows shows dates in
+  - and a date that is not a real day is refused with a word in the status line rather than quietly dropped or
+  carried into an age.
 
 ---
 

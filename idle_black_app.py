@@ -2430,15 +2430,6 @@ def panel_mode(settings, info):
     return clean_panel_overrides(settings.get("panel_overrides")).get(display_signature(info), "auto")
 
 
-def valid_date(text):
-    """A 'YYYY-MM-DD' that is a real day, or False. Anything else is not a date and is not kept as one."""
-    try:
-        time.strptime(str(text), "%Y-%m-%d")
-    except (ValueError, TypeError):
-        return False
-    return True
-
-
 def clean_screen_notes(raw):
     """The purchase dates and serial numbers you typed, each kept against the screen it was typed for. A date
     that is not a real day is forgotten rather than carried: the care log must never claim an age it cannot
@@ -2450,13 +2441,60 @@ def clean_screen_notes(raw):
                 continue
             bought = value.get("bought", "")
             serial = value.get("serial", "")
-            bought = bought.strip()[:10] if isinstance(bought, str) else ""
+            # an older build saved the date exactly as it was typed; normalising it here means a date written
+            # 06/12/2026 last week is still understood today, and one that was never a date is still forgotten
+            bought = parse_bought_date(bought) if isinstance(bought, str) else ""
             serial = serial.strip()[:40] if isinstance(serial, str) else ""
-            if bought and not valid_date(bought):
-                bought = ""
             if bought or serial:
                 clean[key[:24]] = {"bought": bought, "serial": serial}
     return clean
+
+
+def short_date_day_first():
+    """True when this PC's Windows writes dates day-first (06/12/2026 reading as 6 December), from its own
+    short-date pattern - the same convention as the clock on the taskbar, which is how a person reads a date
+    they wrote themselves down. Falls back to day-first when the pattern cannot be read."""
+    try:
+        size = kernel32.GetLocaleInfoW(0x400, 0x1F, None, 0)  # LOCALE_USER_DEFAULT, LOCALE_SSHORTDATE
+        if not size:
+            return True
+        buf = ctypes.create_unicode_buffer(size + 1)
+        kernel32.GetLocaleInfoW(0x400, 0x1F, buf, size + 1)
+        pattern = buf.value
+        d, m = pattern.find("d"), pattern.find("M")
+        return True if d == -1 or m == -1 else d < m
+    except Exception:
+        return True
+
+
+def parse_bought_date(text):
+    """A date as a person writes it - ISO, or in the order this PC's Windows shows dates - as 'YYYY-MM-DD', or
+    None when it is not a date. A slash order that could be read two ways follows the PC's own convention; one
+    that cannot is settled by arithmetic alone, because a month is never 13."""
+    text = str(text).strip()
+    if not text:
+        return None
+    try:
+        time.strptime(text, "%Y-%m-%d")
+        return text
+    except ValueError:
+        pass
+    parts = re.split(r"[/.]", text)
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return None
+    year = next((p for p in parts if len(p) == 4), None)
+    others = [p for p in parts if len(p) != 4]
+    if year is None or len(others) != 2:
+        return None
+    as_written, swapped = (others[0], others[1]), (others[1], others[0])
+    tried = [as_written, swapped] if short_date_day_first() else [swapped, as_written]
+    for first, second in tried:  # (day, month) pairs, in the PC's own order first
+        try:
+            time.strptime(f"{year}-{int(second):02d}-{int(first):02d}", "%Y-%m-%d")  # a real day, or ValueError
+        except ValueError:
+            continue
+        return f"{year}-{int(second):02d}-{int(first):02d}"
+    return None
 
 
 def panel_age_months(bought, today=None):
@@ -3448,9 +3486,10 @@ class App:
         bought_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
         bought_entry.bind("<FocusOut>", lambda e: self.on_screen_notes())
         bought_entry.bind("<Return>", lambda e: self.on_screen_notes())
-        self.tip(bought_entry, "When you bought the screen chosen above, as 2024-03-15. Most makers count warranty "
-                               "from the purchase date, and any claim should carry it. The Stats tab turns it into "
-                               "the panel's age.")
+        self.tip(bought_entry, "When you bought the screen chosen above, written the way your Windows shows dates "
+                               "- 2024-03-15 or 6/12/2024 or 12/6/2024, whichever order this PC uses. Most makers "
+                               "count warranty from the purchase date, and any claim should carry it. The Stats "
+                               "tab turns it into the panel's age.")
         row = self.row(card)
         row.pack(fill="x", pady=(self.pixels(8), 0))
         self.label(row, "Serial number:").pack(side="left")
@@ -5726,7 +5765,13 @@ class App:
         info = self._target_display()
         notes = clean_screen_notes(self.s.get("screen_notes"))
         if info:  # nothing detected means there is no screen to attach the notes to
-            bought = self.bought_var.get().strip()[:10]
+            typed = self.bought_var.get().strip()
+            bought = parse_bought_date(typed) if typed else ""
+            if typed and not bought:
+                # never quietly drop what was typed: say why it was not kept, and keep the box as it is
+                self.set_status("That isn't a date this app can read - write it the way your Windows shows "
+                                "dates, or as year-month-day, for example 2024-03-15.")
+                return
             serial = self.serial_var.get().strip()[:40]
             notes.pop(display_signature(info), None)
             if bought or serial:
