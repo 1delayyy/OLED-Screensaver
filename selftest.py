@@ -152,6 +152,8 @@ def prepare():
     module.set_desktop_icons = lambda *a, **k: None  # must not hide your desktop icons
     module.set_windows_screensaver = lambda *a, **k: None  # must not touch your Windows screensaver setting
     module.set_taskbar_hidden = lambda *a, **k: None  # must not switch your taskbar's auto-hide for real
+    module.launch_translucenttb = lambda *a, **k: False  # must not start TranslucentTB on your PC
+    module.install_translucenttb = lambda *a, **k: (False, "self-test: nothing is installed by a test")
     settings = dict(module.DEFAULTS)
     settings.update({"enabled": False, "update_check": False, "sleep_enabled": False, "ui_scale": 100})
     (WORK / "settings.json").write_text(json.dumps(settings), encoding="utf-8")  # load_settings keeps the copy
@@ -225,6 +227,70 @@ def layout_checks(app, root):
             folded.append(f"{text.splitlines()[0]!r} and its {text.count(chr(10)) + 1} rows")
     control.destroy()
     return wrapped, too_wide, folded
+
+
+def ttb_doors(module):
+    """The TranslucentTB hand-off: finding the package, reading its settings file the way TranslucentTB reads
+    it (comments, trailing commas, and a file that must never be written over when it cannot be parsed), and
+    writing the clear look without disturbing the rest of the file. All of it happens in a temp folder shaped
+    like the package one, so nothing on the real PC is touched."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "Packages"
+        settings = base / "28017CharlesMilette.TranslucentTB_v826wp6bftszj" / "RoamingState" / "settings.json"
+        empty = module.find_translucenttb(packages_dir=base)
+        check("an empty Packages folder means TranslucentTB is not installed",
+              not empty["installed"] and not empty["aumid"] and empty["settings_path"] is None)
+        ok, why = module.set_ttb_desktop_clear(packages_dir=base)
+        check("writing the clear look on a PC without TranslucentTB says so, and writes nothing",
+              not ok and "not installed" in why and not settings.exists())
+
+        settings.parent.mkdir(parents=True)
+        found = module.find_translucenttb(packages_dir=base)
+        check("the package folder is found, with its settings file and Start-menu id",
+              found["installed"] and found["settings_path"] == str(settings)
+              and found["aumid"].endswith("!TranslucentTB"), found.get("aumid") or "-")
+
+        settings.write_text('{"verbosity": "warn", "desktop_appearance": {"accent": "normal"},\n'
+                            '  "maximized_window_appearance": {"enabled": true}}  // a comment\n',
+                            encoding="utf-8")
+        ok, _msg = module.set_ttb_desktop_clear(packages_dir=base)
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        check("the clear look lands in a real settings file - comments and all - keeping every other setting",
+              ok and data["desktop_appearance"]["accent"] == "clear"
+              and data["desktop_appearance"]["color"] == "#00000000"
+              and data["verbosity"] == "warn" and data["maximized_window_appearance"]["enabled"] is True)
+        check("the accent read back from the file is the one written",
+              module.ttb_desktop_accent(packages_dir=base) == "clear")
+
+        settings.write_text('{"a": 1', encoding="utf-8")
+        before = settings.read_text(encoding="utf-8")
+        ok, why = module.set_ttb_desktop_clear(packages_dir=base)
+        check("a settings file that cannot be parsed is refused, and left exactly as it was",
+              not ok and "could not be parsed" in why and settings.read_text(encoding="utf-8") == before)
+
+        settings.unlink()
+        ok, _msg = module.set_ttb_desktop_clear(packages_dir=base)
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        check("a missing settings file is created with the clear look, ready for TranslucentTB's first run",
+              ok and data["desktop_appearance"]["accent"] == "clear")
+
+        value, err = module.read_json_leniently('{"u": "https://x", "b": [1, 2,],} /* c */ // d\n')
+        check("comments, trailing commas and URLs inside strings are read the way TranslucentTB reads them",
+              err is None and value == {"u": "https://x", "b": [1, 2]}, str(err) or "-")
+        value, err = module.read_json_leniently('{"a": "unterminated')
+        check("a broken file is reported as broken, not guessed at", value is None and bool(err))
+
+    check("the XAML taskbar is told from the Windows build: 22000 and up yes, Windows 10 no",
+          module.taskbar_is_xaml("26300.10075") and module.taskbar_is_xaml("22621.1")
+          and not module.taskbar_is_xaml("19045.2155") and not module.taskbar_is_xaml("unknown"))
+
+    cmd = module.ttb_winget_command()
+    check("the winget command installs TranslucentTB by its own package id, asking nothing mid-way",
+          cmd[:4] == ["winget", "install", "-e", "--id"] and module.TTB_WINGET_ID in cmd
+          and "--accept-package-agreements" in cmd and "--accept-source-agreements" in cmd, " ".join(cmd))
+    check("winget availability is answered as a plain yes or no, and the installer is never run by a test",
+          isinstance(module.winget_available(), bool))
 
 
 def update_checks(app, module, root):
@@ -358,18 +424,22 @@ def update_checks(app, module, root):
                 found += inside(child, class_name)
             return found
 
-        words = "".join(box.get("1.0", "end") for box in inside(tops[-1], "Text")) if tops else ""
-        pressed = [str(b.cget("text")) for b in inside(tops[-1], "TButton")] if tops else []
-        title = tops[-1].title() if tops else ""
+        # the notes window, found by its name and not by the stack: a 'Saved' toast - topmost, and alive for
+        # nearly two seconds after the last settings change - can sit above any window, and which one that is
+        # is a matter of timing, not of what this door is testing
+        new_win = next((w for w in tops if "What's new" in w.title()), None)
+        words = "".join(box.get("1.0", "end") for box in inside(new_win, "Text")) if new_win else ""
+        pressed = [str(b.cget("text")) for b in inside(new_win, "TButton")] if new_win else []
+        title = new_win.title() if new_win else ""
         check("What's new shows the notes written for that release, not just a number",
-              bool(tops) and "A door that opens" in words and "9.9.9" in title, f"{title}: {words[:60]!r}")
+              bool(new_win) and "A door that opens" in words and "9.9.9" in title, f"{title}: {words[:60]!r}")
         check("and it offers to leave this alone as well as to install",
               "Skip this version" in pressed and "Not now" in pressed and "Download and install" not in pressed,
               ", ".join(pressed))
-        next(b for b in inside(tops[-1], "TButton") if str(b.cget("text")) == "Skip this version").invoke()
+        next(b for b in inside(new_win, "TButton") if str(b.cget("text")) == "Skip this version").invoke()
         root.update()
         check("'Skip this version' is kept, and silences the card",
-              app.s["update_skipped"] == "9.9.9" and app._release is None and not tops[-1].winfo_exists(),
+              app.s["update_skipped"] == "9.9.9" and app._release is None and not new_win.winfo_exists(),
               str(app.s["update_skipped"]))
         said.clear()
         app._release = None
@@ -1068,6 +1138,15 @@ def main():
             check("auto-hide from the tray asks Windows, then says what Windows really has",
                   asked == [not was] and bool(app.taskbar.get()) == was,
                   f"asked for {'hiding' if not was else 'showing'}, Windows still says {app.taskbar.get()}")
+
+        ttb_doors(module)  # the TranslucentTB hand-off, entirely in a temp folder
+        look_words = button_words(app._pages["Taskbar & looks"][1])
+        if app._xaml_taskbar:
+            check("the Taskbar card offers the TranslucentTB hand-off on a XAML taskbar",
+                  any("TranslucentTB" in w for w in look_words), str(look_words))
+        else:
+            check("the Taskbar card keeps its plain words on a classic taskbar",
+                  not any("TranslucentTB" in w for w in look_words), str(look_words))
 
         update_checks(app, module, root)  # the updater, with a fake release and no internet
 

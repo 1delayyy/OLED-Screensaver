@@ -38,7 +38,7 @@ except Exception:
     pystray = Image = ImageDraw = None  # no tray icon, and make_tray_image knows not to try drawing one
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.10.6"
+APP_VERSION = "1.10.7"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
@@ -1801,6 +1801,229 @@ def describe_taskbar():
     return lines or ["  (taskbar window not found)"]
 
 
+# ---------- TranslucentTB hand-off (Windows 11's XAML taskbar) ----------
+# Since Windows 11 the taskbar is drawn with XAML inside Explorer, and the accent call above is ignored by it -
+# Windows paints its own look back over anything tried from outside the process. TranslucentTB reached the same
+# wall and went through it: it loads a helper into explorer.exe and restyles the bar's XAML brushes from inside.
+# Its 2026.4 release (November 2026) is what makes the see-through look work again on build 26300.10075, which
+# moved the bar's XAML element into new containers and broke the older detection.
+# This app never puts code inside Explorer - that is TranslucentTB's job, and its maintenance treadmill. What it
+# does instead is hand over: launch TranslucentTB, write 'clear' into its live settings file (the running app
+# reloads about 200 ms after a save, no restart needed), and measure the result with the same on-screen readings
+# used everywhere else. The portable zip has no fixed home to find and is left alone.
+TTB_STORE_ID = "9PF4KZ2VN4W9"  # the Microsoft Store listing; winget's msstore id is the same number
+TTB_EXE = "translucenttb.exe"
+TTB_ACCENTS = ("normal", "opaque", "clear", "blur", "acrylic")  # lowercase is the only spelling it reads
+
+
+def taskbar_is_xaml(build=None):
+    """True on Windows 11 and newer (build 22000+), where the taskbar is drawn with XAML inside Explorer: the
+    accent call cannot make that bar fully see-through, so TranslucentTB is the dependable route there. Pass a
+    build string to ask about a version instead of the one running."""
+    build = build if build is not None else windows_build()
+    try:
+        return int(str(build).split(".")[0]) >= 22000
+    except ValueError:
+        return False
+
+
+def find_translucenttb(packages_dir=None):
+    """What this PC has of TranslucentTB: installed (Store/winget/App-Installer package), running, where its
+    settings file lives and how to start it. Pass packages_dir to look somewhere else - the self-test does."""
+    info = {"installed": False, "running": False, "package_dir": None, "settings_path": None, "aumid": None}
+    info["running"] = TTB_EXE in running_exe_names()
+    base = Path(packages_dir) if packages_dir else Path(os.environ.get("LOCALAPPDATA", "")) / "Packages"
+    try:
+        hits = sorted((p for p in base.glob("*TranslucentTB*") if p.is_dir()), key=lambda p: len(p.name))
+    except OSError:
+        hits = []
+    if hits:
+        pkg = hits[0]  # the shortest name is the real package family folder, not some stray directory
+        info.update(installed=True, package_dir=str(pkg), settings_path=str(pkg / "RoamingState" / "settings.json"),
+                    aumid=f"{pkg.name}!TranslucentTB")  # the package's Start-menu entry id
+    return info
+
+
+def launch_translucenttb(info=None):
+    """Start TranslucentTB: through its AppsFolder entry when the package is there, else through the ttb alias
+    the package registers. Explorer does the launching, so nothing here can hang or bring this app down."""
+    info = info or find_translucenttb()
+    quiet = subprocess.DEVNULL
+    if info["aumid"]:
+        try:
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{info['aumid']}"], stdout=quiet, stderr=quiet)
+            return True
+        except OSError:
+            pass
+    try:
+        alias = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps" / "ttb.exe"
+        if alias.exists():
+            subprocess.Popen([str(alias)], stdout=quiet, stderr=quiet)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def read_json_leniently(text):
+    """Parse JSON the way TranslucentTB reads its own settings file: // and /* */ comments and trailing commas
+    are allowed (RapidJSON with those flags), a leading byte-order mark is ignored. Returns (value, None) when it
+    parses, (None, reason) when it does not - and a file this app could not parse is never one to write over."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    break
+                j += 1
+            if j >= n:
+                return None, "a string never ends"
+            out.append(text[i:j + 1])  # a // inside a string is part of the string, not a comment
+            i = j + 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            if j < 0:
+                return None, "a /* comment never ends"
+            i = j + 2
+            continue
+        if c == ",":  # drop it when the next real token closes a list or object: TranslucentTB allows that
+            j = i + 1
+            while j < n:
+                if text[j] in " \t\r\n":
+                    j += 1
+                elif text.startswith("//", j):
+                    k = text.find("\n", j)
+                    j = n if k < 0 else k + 1
+                elif text.startswith("/*", j):
+                    k = text.find("*/", j + 2)
+                    j = n if k < 0 else k + 2
+                else:
+                    break
+            if j < n and text[j] in "]}":
+                i += 1
+                continue
+        out.append(c)
+        i += 1
+    try:
+        return json.loads("".join(out)), None
+    except ValueError as e:
+        return None, str(e)
+
+
+def _ttb_settings(packages_dir=None):
+    """TranslucentTB's settings file as (path, data, error): path is None when it is not installed, data is
+    None when there is no file yet (an empty dict) or it cannot be parsed, and error explains why."""
+    info = find_translucenttb(packages_dir)
+    if not info["installed"]:
+        return None, None, "not installed"
+    path = Path(info["settings_path"])
+    if not path.exists():
+        return path, {}, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        return path, None, f"couldn't be read: {e}"
+    data, err = read_json_leniently(text)
+    if err or not isinstance(data, dict):
+        return path, None, "it could not be parsed"
+    return path, data, None
+
+
+def set_ttb_desktop_clear(accent="clear", packages_dir=None):
+    """Ask TranslucentTB for a desktop look on the taskbar, keeping every other setting its file already holds.
+    'clear' is the fully see-through one; the check uses 'opaque' as the solid end of the measurement. The
+    running app reloads the file about 200 ms after it is saved, so no restart is needed. A file that cannot be
+    parsed is never written over - that file is not this app's to replace. Returns (True, message) or
+    (False, reason)."""
+    path, data, err = _ttb_settings(packages_dir)
+    if path is None:
+        return False, "TranslucentTB is not installed on this PC."
+    if err:
+        return False, (f"TranslucentTB's settings file {err}. Open it from TranslucentTB's tray icon "
+                       "(Advanced > Edit settings), fix it or delete the file, then try again.")
+    desktop = data.get("desktop_appearance")
+    if desktop is None:
+        desktop = {}
+    elif not isinstance(desktop, dict):
+        return False, ("TranslucentTB's settings file holds something unexpected where 'desktop_appearance' "
+                       "should be. Fix it from TranslucentTB's tray icon (Advanced > Edit settings), then try "
+                       "again.")
+    desktop = dict(desktop)
+    desktop.update({"accent": accent, "color": "#00000000", "show_line": False})
+    data["desktop_appearance"] = desktop
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError as e:
+        return False, f"Couldn't write TranslucentTB's settings file: {e}"
+    return True, (f"TranslucentTB's settings now ask for '{accent}'. It reloads its settings about a second "
+                  "after the save - give the bar a moment.")
+
+
+def ttb_desktop_accent(packages_dir=None):
+    """The accent TranslucentTB's settings file asks for on the desktop, or None when there is no file, it
+    cannot be read, or it asks for something else. Used by the check to say what the bar is meant to look like,
+    and by the hand-off to know what to put back afterwards."""
+    _path, data, err = _ttb_settings(packages_dir)
+    if err or not isinstance(data, dict):
+        return None
+    desktop = data.get("desktop_appearance")
+    accent = desktop.get("accent") if isinstance(desktop, dict) else None
+    return accent if isinstance(accent, str) else None
+
+
+TTB_WINGET_ID = "CharlesMilette.TranslucentTB"  # the package's own id in winget's community repository
+
+
+def winget_available():
+    """True when winget can be run: it ships with Windows 11 (App Installer); Windows 10 PCs often do not have
+    it until it is fetched from the Microsoft Store."""
+    return shutil.which("winget") is not None
+
+
+def ttb_winget_command():
+    """The winget command that installs TranslucentTB from its own project's package: the two agreement flags
+    are what keeps it from stopping to ask anything mid-way. The package installs for the current user only, so
+    no administrator prompt appears."""
+    return ["winget", "install", "-e", "--id", TTB_WINGET_ID,
+            "--accept-package-agreements", "--accept-source-agreements"]
+
+
+def install_translucenttb(timeout=300):
+    """Install TranslucentTB with winget, without leaving this window. Returns (True, message) when the package
+    is there afterwards, (False, reason) with the reason winget gave when it is not. Running it twice is safe:
+    winget finds the package already there and changes nothing."""
+    if not winget_available():
+        return False, ("winget is not available on this PC - it comes with App Installer from the "
+                       "Microsoft Store.")
+    try:
+        done = subprocess.run(ttb_winget_command(), capture_output=True, text=True, timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return False, (f"winget was still working after {timeout // 60} minutes - check the internet connection "
+                       "and press the button again.")
+    except OSError as e:
+        return False, f"winget could not be started: {e}"
+    # winget exits oddly for 'already installed', so the package on the PC is the truth, not the exit code
+    if done.returncode == 0 or find_translucenttb()["installed"]:
+        return True, "TranslucentTB is installed."
+    tail = [line for line in (done.stdout or "").splitlines() if line.strip()]
+    why = tail[-1].strip() if tail else f"winget exited with {done.returncode}"
+    return False, f"winget did not install TranslucentTB: {why}"
+
+
 # ---------- screen time recorder ----------
 STATS_FILE = APP_DIR / "screen_time.json"
 
@@ -3347,6 +3570,13 @@ class App:
         self._wraps = []
         self._check_plan = []          # the 'Check if it works' steps, run one per timer tick
         self._check_gaps = {"off": [], "on": []}
+        self._ttb_plan = []            # the same check run through TranslucentTB's own settings file instead
+        self._ttb_gaps = {"solid": [], "clear": []}
+        self._ttb_restore = "clear"    # the desktop accent to put back when a TranslucentTB check ends
+        self._ttb_reveal = False       # True while a check shows an auto-hidden bar for the measurement
+        self._ttb_wait_left = 0        # half-second waits left for a just-started TranslucentTB to appear
+        self._ttb_install_busy = False  # True while winget is installing TranslucentTB in a thread
+        self._ttb_install_result = None  # (True/False, message) from that thread, picked up by the main loop
         self._check_applied = False
         self._check_reveal = False
         self._look_min = None          # most see-through bar reading so far (see clear_look_is_lost)
@@ -3648,6 +3878,15 @@ class App:
                        "Windows has won.")
         self.clear_note = self.label(card, "", muted=True)
         self.clear_note.pack(anchor="w", pady=(6, 0))
+        # Windows 11's bar is XAML-drawn inside Explorer, where the clear call above cannot reach: the honest
+        # note and the hand-off button live here instead. Windows 10 machines keep the plain card.
+        self._xaml_taskbar = taskbar_is_xaml()
+        if self._xaml_taskbar:
+            self.ttb_note = self.label(card, "", muted=True)
+            self.ttb_note.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+            self.ttb_button = self.button(card, "Use TranslucentTB", self.on_ttb_handoff)
+            self.ttb_button.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+            self.refresh_ttb_note()
 
         # ----- Screens tab -----
         card = self.card(display_tab, "Which screen")
@@ -4627,7 +4866,14 @@ class App:
                                                                      else " (watching unavailable)"),
                 f"Keyboard and mouse go to the desktop: {session_desktop() or '(not your session)'}",
                 f"Taskbar effect: {'clear' if self._clear_applied else 'fade' if self._fade_applied else 'off'} "
-                f"(last check: {self._clear_result})", "Taskbar windows:"] + describe_taskbar() + [""]
+                f"(last check: {self._clear_result})"]
+            if taskbar_is_xaml():
+                ttb = find_translucenttb()
+                state = ("running" if ttb["running"] else "installed, not running" if ttb["installed"]
+                         else "not installed")
+                lines.append(f"Taskbar is XAML-drawn (Windows 11): full see-through is TranslucentTB's job "
+                             f"({state})")
+            lines += ["Taskbar windows:"] + describe_taskbar() + [""]
             if self.active_driver() == "windows":
                 saved = NATIVE_STATE_FILE.read_text(encoding="utf-8") if NATIVE_STATE_FILE.exists() \
                     else "(none - not black)"
@@ -5761,6 +6007,11 @@ class App:
             self._install_error = self._install_result  # not _update_error: this is not about asking GitHub
             self._install_result = None
             self.refresh_update_card()
+        if self._ttb_install_result:
+            ok, message = self._ttb_install_result
+            self._ttb_install_result = None
+            self._ttb_install_busy = False
+            self._ttb_install_done(ok, message)
         if self._update_done and not self._update_toasted:  # a handover from the last start, judged by the app itself
             self._update_toasted = True
             self.toast(self._update_done.split(":")[0])
@@ -6388,7 +6639,13 @@ class App:
 
     # ----- transparent taskbar, text size and window size -----
     def on_clear_toggle(self):
-        if self.clear_var.get() and taskbar_hidden():
+        if self.clear_var.get() and taskbar_is_xaml():
+            self.show_clear_note("Windows 11 draws the taskbar with XAML inside Explorer and paints its own look "
+                                 "back over the clear call, so this alone will not make it fully see-through - "
+                                 "the TranslucentTB button on this card is the dependable route. The call is "
+                                 "kept all the same: it is what Windows 10 machines need, and with the fade "
+                                 "option it can still help here.")
+        elif self.clear_var.get() and taskbar_hidden():
             self.show_clear_note("Your taskbar is set to auto-hide, so the clear look only shows in the thin strip "
                                  "that appears at the screen edge. Untick 'Hide the taskbar (auto-hide)' above to see "
                                  "it all the time.")
@@ -6417,8 +6674,14 @@ class App:
         the effect actually works."""
         if self._check_plan:
             return
+        if taskbar_is_xaml() and find_translucenttb()["installed"]:
+            self._check_ttb()  # the bar is XAML-drawn: toggle TranslucentTB's look instead of a call it ignores
+            return
         self._check_gaps, self._check_applied = {"off": [], "on": []}, False
-        self._check_reveal = not bar_is_shown() and taskbar_hidden()  # an unseen bar has no colours to read
+        # Auto-hide parks the bar the moment the mouse moves away, so whenever it is on the whole check runs
+        # with the bar held out - not only when it happened to be parked at the press. Held out it can slide
+        # back in between readings, and then there are no colours to read at all.
+        self._check_reveal = taskbar_hidden()
         plan = [(lambda: set_taskbar_hidden(False), 1300)] if self._check_reveal else []
         for _ in range(3):
             for on in (False, True):
@@ -6457,14 +6720,18 @@ class App:
     def _finish_check(self):
         every = bool(self.clear_var.get() or self.fade_var.get())
         self._effect(every)  # leave the bar as the settings say, not as the test left it
+        visible = bar_is_shown()  # before auto-hide goes back: the failure message needs to know what was seen
         if self._check_reveal:
             set_taskbar_hidden(True)  # auto-hide back the way you had it
         off, on = median(self._check_gaps["off"]), median(self._check_gaps["on"])
         build = windows_build()
         if off < 0 or on < 0:
             self._clear_result = "couldn't read the taskbar"
-            self.show_clear_note(f"Nothing could be measured (Windows build {build}) - the bar's colours could not "
-                                 "be read. A full-screen game or a locked screen in the way will do that.")
+            why = ("the bar was out of sight while the readings were taken - auto-hide parks it as soon as the "
+                   "mouse moves away" if not visible else
+                   "a full-screen game or a locked screen was in the way")
+            self.show_clear_note(f"Nothing could be measured (Windows build {build}) - the bar's colours could "
+                                 f"not be read: {why}. Press the button again with the bar in view.")
             return
         seen = [g for g in self._check_gaps["on"] if g >= 0]
         self._look_min, self._look_ref = (min(seen) if seen else None), time.monotonic()
@@ -6491,6 +6758,219 @@ class App:
 
     def show_clear_note(self, text):
         self.clear_note.config(text=text)
+
+    # ----- the TranslucentTB hand-off (Windows 11's XAML taskbar) -----
+    def refresh_ttb_note(self, ttb=None):
+        """What the Taskbar card says about TranslucentTB right now: the XAML truth, and whether the button
+        hands over to an installed, running copy or opens the Store page instead."""
+        if not getattr(self, "ttb_note", None):
+            return
+        ttb = ttb or find_translucenttb()
+        truth = ("Windows 11 draws the taskbar with XAML inside Explorer, and Windows paints its own look back "
+                 "over this app's clear call - a fully see-through bar is TranslucentTB's job: it restyles the "
+                 "bar from inside Explorer. This app never puts code inside Explorer, so it hands the job over "
+                 "instead.")
+        if not ttb["installed"]:
+            self.ttb_button.config(text="Get TranslucentTB")
+            if winget_available():
+                self.ttb_note.config(text=truth + " TranslucentTB is not installed on this PC; the button asks "
+                                     "before installing it with winget - free and open source, for your user "
+                                     "only - and carries on with the see-through bar.")
+            else:
+                self.ttb_note.config(text=truth + " TranslucentTB is not installed on this PC, and winget is "
+                                     "not available either; the button opens its Microsoft Store page (free).")
+        elif ttb["running"]:
+            self.ttb_button.config(text="Use TranslucentTB")
+            self.ttb_note.config(text=truth + " TranslucentTB is running: the button sets its desktop look to "
+                                 "fully clear - it reloads about a second after the save, no clicking in its "
+                                 "tray menu - then measures the bar.")
+        else:
+            self.ttb_button.config(text="Use TranslucentTB")
+            self.ttb_note.config(text=truth + " TranslucentTB is installed but not running: the button starts "
+                                 "it, sets its desktop look to fully clear, then measures the bar.")
+
+    def on_ttb_handoff(self):
+        """One click from this app to the see-through bar: TranslucentTB installed - or installed on the spot,
+        with the person's yes - started if it was not, its settings file asked for the fully clear look, and the
+        result measured with this app's own on-screen readings. Nothing goes into Explorer and no TranslucentTB
+        file is touched beyond its settings - the hand-over is that file, which the running app reloads by
+        itself."""
+        ttb = find_translucenttb()
+        self.refresh_ttb_note(ttb)
+        if not ttb["installed"]:
+            self._ttb_offer_install()
+            return
+        self._ttb_write_and_measure(ttb)
+
+    def _ttb_write_and_measure(self, ttb):
+        """The part of the hand-off that is the same whether TranslucentTB was there all along or was just
+        installed: its settings file asked for the fully clear look, the app running, the bar measured."""
+        ok, message = set_ttb_desktop_clear()
+        if not ok:
+            self.show_clear_note(message)
+            return
+        if not ttb["running"]:
+            self.show_clear_note("Starting TranslucentTB...")
+            if not launch_translucenttb(ttb):
+                self.show_clear_note("TranslucentTB's settings are set to the fully clear look, but it could "
+                                     "not be started - open it from the Start menu and the bar goes see-through "
+                                     "as soon as it runs.")
+                return
+            self._ttb_wait_left = 16  # up to 8 seconds for the app to appear, asked half a second at a time
+            self.root.after(500, self._ttb_wait)
+            return
+        self.show_clear_note("TranslucentTB is running and its settings now ask for the fully clear look; the "
+                             "bar reloads them in about a second. Measuring next...")
+        self.root.after(1400, self._check_ttb)
+
+    def _ttb_offer_install(self):
+        """TranslucentTB is not there: ask, then install it with winget - the free, open-source tool from its
+        own project's package - and carry on with the hand-off. The question is the consent: nothing is
+        downloaded before a yes. Without winget this PC falls back to the Microsoft Store page, which needs one
+        click there instead."""
+        if self._ttb_install_busy:
+            return
+        if not winget_available():
+            self.show_clear_note("TranslucentTB is not installed on this PC, and winget - the command line "
+                                 "this app installs programs with - is not either. The button has opened its "
+                                 "Microsoft Store page: install it there (free), then press the button again.")
+            self._open_ttb_store_page()
+            return
+        if not messagebox.askyesno(
+                APP_NAME,
+                "TranslucentTB is not installed on this PC.\n\n"
+                "Install it now? It is free and open source, installed from its own project's package in "
+                "winget's repository, for your user only - no administrator prompt appears.\n\n"
+                "Press Yes to install it and carry on with the see-through bar."):
+            self.show_clear_note("Nothing was installed. Press the button again to be asked, or get "
+                                 "TranslucentTB from the Microsoft Store or its GitHub page yourself.")
+            return
+        self.show_clear_note("Installing TranslucentTB - the download is a few megabytes, and winget works on "
+                             "it out of sight until it is done...")
+        self._ttb_install_busy = True
+        threading.Thread(target=self._ttb_install_worker, daemon=True).start()
+
+    def _ttb_install_worker(self):
+        """winget runs out of a thread: the window must never wait on a download."""
+        try:
+            result = install_translucenttb()
+        except Exception as e:  # the thread must never die silently: the card has to say something
+            log(f"installing TranslucentTB failed: {type(e).__name__}: {e}")
+            result = (False, f"installing TranslucentTB failed: {type(e).__name__}: {e}")
+        self._ttb_install_result = result
+
+    def _ttb_install_done(self, ok, message):
+        if not ok:
+            self.show_clear_note(f"{message} The button has opened its Microsoft Store page - installing from "
+                                 "there needs one click, and the rest of the hand-over works the same.")
+            self._open_ttb_store_page()
+            return
+        ttb = find_translucenttb()
+        self.refresh_ttb_note(ttb)
+        if not ttb["installed"]:
+            self.show_clear_note("winget said TranslucentTB is installed, but the package is not on this PC - "
+                                 "check the Start menu, then press the button again.")
+            return
+        self._ttb_write_and_measure(ttb)
+
+    def _open_ttb_store_page(self):
+        try:
+            os.startfile(f"ms-windows-store://pdp/?productid={TTB_STORE_ID}")
+        except OSError:
+            webbrowser.open(f"https://www.microsoft.com/store/productId/{TTB_STORE_ID}")
+
+    def _ttb_wait(self):
+        """Waiting for a just-started TranslucentTB to appear; the measurement starts the moment it does."""
+        if TTB_EXE in running_exe_names():
+            self._check_ttb()
+            return
+        self._ttb_wait_left -= 1
+        if self._ttb_wait_left > 0:
+            self.root.after(500, self._ttb_wait)
+            return
+        self.show_clear_note("TranslucentTB's settings are set to the fully clear look, but the app did not "
+                             "start - open it from the Start menu; the bar goes see-through as soon as it runs.")
+
+    def _check_ttb(self):
+        """The same before/after check run through TranslucentTB itself: the bar is measured with its settings
+        file asking for solid (opaque) and for see-through (clear), alternating, because a single pair is fooled
+        by a moving wallpaper or a ticking clock. When it ends the desktop look goes back to whatever the file
+        asked for before - the check measures the look, it does not change what you keep."""
+        if self._ttb_plan:
+            return
+        _path, _data, err = _ttb_settings()
+        if err:
+            self.show_clear_note(f"TranslucentTB's settings file {err} - the check cannot run. Fix it from "
+                                 "TranslucentTB's tray icon (Advanced > Edit settings).")
+            return
+        accent = ttb_desktop_accent()
+        self._ttb_restore = accent if accent in TTB_ACCENTS else "clear"
+        self._ttb_gaps = {"solid": [], "clear": []}
+        self._ttb_reveal = taskbar_hidden()  # the same hold as the plain check: auto-hide on means the bar is
+        # held out for the whole check, and put back the way it was when it ends
+        plan = [(lambda: set_taskbar_hidden(False), 1300)] if self._ttb_reveal else []
+        for _ in range(3):
+            for accent_asked, key in (("opaque", "solid"), ("clear", "clear")):
+                plan.append((lambda accent_asked=accent_asked: set_ttb_desktop_clear(accent_asked), 1300))
+                plan.append((lambda key=key: self._ttb_collect(key), 0))
+        plan.append((self._ttb_finish, 0))
+        self._ttb_plan = plan
+        self.show_clear_note("Checking... TranslucentTB changes the bar's look a few times"
+                             + (" and shows the bar for a moment because it is set to auto-hide"
+                                if self._ttb_reveal else "") + ".")
+        self.root.after(60, self._ttb_step)
+
+    def _ttb_step(self):
+        action, wait = self._ttb_plan.pop(0)
+        try:
+            action()
+        except Exception as e:
+            self._ttb_plan = []
+            self.show_clear_note(f"The check couldn't finish: {e}")
+            return
+        if self._ttb_plan:
+            self.root.after(wait or 60, self._ttb_step)
+
+    def _ttb_collect(self, key):
+        gap = translucency_gap()
+        if gap >= 0:
+            self._ttb_gaps[key].append(gap)
+        done = sum(len(v) for v in self._ttb_gaps.values())
+        self.show_clear_note(f"Measuring... {done} of 6 readings"
+                             + (" (couldn't read the bar - is it hidden behind something?)" if gap < 0 else ""))
+
+    def _ttb_finish(self):
+        visible = bar_is_shown()  # before auto-hide goes back: the failure message needs to know what was seen
+        if self._ttb_reveal:
+            set_taskbar_hidden(True)  # auto-hide back the way you had it
+        set_ttb_desktop_clear(accent=self._ttb_restore)  # the look the settings file asked for before the check
+        solid, clear = median(self._ttb_gaps["solid"]), median(self._ttb_gaps["clear"])
+        build = windows_build()
+        if solid < 0 or clear < 0:
+            self._clear_result = "TranslucentTB check: couldn't read the taskbar"
+            why = ("the bar was out of sight while the readings were taken - auto-hide parks it as soon as the "
+                   "mouse moves away" if not visible else
+                   "a full-screen game or a locked screen was in the way")
+            self.show_clear_note(f"Nothing could be measured (Windows build {build}) - {why}. Press the button "
+                                 "again with the bar in view.")
+            return
+        seen = [g for g in self._ttb_gaps["clear"] if g >= 0]
+        self._look_min, self._look_ref = (min(seen) if seen else None), time.monotonic()
+        gain = round(solid - clear, 1)
+        self._clear_result = f"TranslucentTB: {solid} solid -> {clear} see-through"
+        if gain >= 8:
+            self.show_clear_note(f"TranslucentTB makes the bar see-through on build {build}: it measures {solid} "
+                                 f"(solid) while its settings ask for opaque and {clear} (see-through) while they "
+                                 f"ask for clear. The settings file holds '{self._ttb_restore}' again - the look "
+                                 "you had - and TranslucentTB keeps it; this app only measures it.")
+        elif solid < 12:
+            self.show_clear_note(f"Can't tell on this desktop (build {build}): the wallpaper next to the bar is "
+                                 f"the same colour as the bar itself ({solid} solid, {clear} see-through). Run "
+                                 "this again with a bright wallpaper behind the taskbar.")
+        else:
+            self.show_clear_note(f"TranslucentTB changed the bar by only {gain} on build {build} ({solid} solid, "
+                                 f"{clear} see-through). Check its tray icon still shows Clear for the desktop, "
+                                 "and that no other taskbar app is fighting it.")
 
     def apply_taskbar_clear(self):
         clear, fade = self.s["taskbar_clear"], self.s["taskbar_fade"]

@@ -9,6 +9,38 @@ right, the split between those builds is not.
 
 ---
 
+## 1.10.7 — 6 December 2026
+
+### Added
+
+- **The fully see-through taskbar on Windows 11 — by hand-off, honestly.** Windows 11 draws the taskbar with
+  XAML inside Explorer, and Windows paints its own look back over this app's clear call, so on those builds the
+  clear and fade options alone cannot reach the fully transparent look (the one TranslucentTB delivers by
+  restyling the bar from inside `explorer.exe` — its 2026.4 release is what fixed it on build 26300.10075). This
+  app never puts code inside Explorer, so instead it hands the job over: the Taskbar & looks card says what is
+  really going on, and its new button starts TranslucentTB if it is not running, writes `clear` into its live
+  settings file — it reloads about a second after the save, no clicking in its tray menu — and then measures
+  the bar with this app's own on-screen readings. Without TranslucentTB installed, the button asks first and
+  then installs it with winget — the free, open-source package from its own project's repository, installed
+  for the current user only, with no administrator prompt — and carries on with the same hand-off; where
+  winget is not available it opens the Microsoft Store page instead. **Check if it works** now runs the
+  before/after measurement through TranslucentTB's
+  own settings file (solid `opaque` vs `clear`, alternating, exactly as the plain check alternates the app's
+  two layers), and puts the desktop look back to whatever the file asked for when it ends. The settings file
+  is parsed the way TranslucentTB reads it — comments and trailing commas allowed — and a file that cannot be
+  parsed is never written over. Windows 10 machines keep the plain card and the plain check.
+
+### Fixed
+
+- **The measurement no longer misreads an auto-hidden taskbar.** Both checks held the bar out for themselves
+  only when it happened to be parked at the moment the button was pressed. With auto-hide on, the bar slides
+  out when the mouse reaches it and back in when the mouse leaves — so a check started while the bar was out
+  could measure nothing but the parked window, and said a full-screen game or a locked screen was in the way.
+  Now the bar is held out for the whole check whenever auto-hide is on, and put back the way it was when the
+  check ends — and a failure says which of the two it actually saw.
+
+---
+
 ## 1.10.6 — 6 December 2026
 
 ### Added

@@ -5,7 +5,9 @@
 <img src="docs/hero.png" alt="The app's icon: a crescent moon resting on an ink tile" width="128">
 
 **Blacks out your screens when you walk away, so an OLED panel does not burn in the taskbar, the icons or a static
-game HUD — and makes the Windows 11 taskbar properly see-through instead of grey frosted glass.**
+game HUD — and gets the taskbar properly see-through instead of grey frosted glass: this app's own effect on
+Windows 10, and a one-click hand-off to [TranslucentTB](https://github.com/TranslucentTB/TranslucentTB) on
+Windows 11, whose XAML taskbar only that tool can restyle.**
 
 [![Latest release](https://img.shields.io/github/v/release/1delayyy/OLED-Screensaver?label=latest%20release&color=4cc2ff)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-202020)
@@ -32,7 +34,13 @@ is touched.
 - **Puts everything back**: your wallpaper, your desktop icons, your taskbar, the windows you had open. A crash
   while black is undone on the next start.
 - **Keeps the taskbar transparent** through Windows updates, sleep and unlock: it measures how see-through the bar
-  actually is and re-applies the effect when Windows paints its own look back over it.
+  actually is and re-applies the effect when Windows paints its own look back over it. On Windows 11 the bar is
+  drawn with XAML inside Explorer, which this app's call cannot reach — so there the see-through look is handed to
+  [TranslucentTB](https://github.com/TranslucentTB/TranslucentTB) in one click: the app starts it if needed, writes
+  `clear` into its live settings file (it reloads a second later, no tray clicking), and measures the result with
+  its own on-screen readings. This app never puts code inside Explorer — that is TranslucentTB's job. Without it
+  installed, the button asks first and then installs it with winget — free and open source, for the current user
+  only, no administrator prompt — or opens the Microsoft Store page where winget is not available.
 - **Gets Windows' own screensaver out of the way**: Windows starts its own screensaver on that same idle clock, on
   top of the black screen. The app reads what Windows has chosen, says whether it will really cover the black
   screen, and switches it off with one click - keeping what was set there so it can be put back.
@@ -178,7 +186,7 @@ opens the log file and leaves a dated copy on your Desktop, so there is a file t
 | What you see | What it usually is |
 | --- | --- |
 | "Wallpaper Engine didn't answer" | It is probably running as administrator, or not running. |
-| The taskbar looks solid again | Windows painted its own look back. The Taskbar & looks tab has a **Check if it works** button that measures the bar with the effect off and on and tells you which layer is refusing; the app re-applies it on its own otherwise. |
+| The taskbar looks solid again | Windows painted its own look back. The Taskbar & looks tab has a **Check if it works** button that measures the bar with the effect off and on and tells you which layer is refusing; the app re-applies it on its own otherwise. On Windows 11 the bar is XAML-drawn, so full see-through is TranslucentTB's job — the same tab has the hand-off button, and **Check if it works** measures through TranslucentTB's settings file when it is installed. |
 | "Windows refused the autostart entry" | Antivirus blocks autostart entries for programs it does not know, and this app deliberately does not try to sneak past that: allow the program in your antivirus software, then untick and tick the box again. An install to `%LocalAppData%\Programs` gives you a stable path to allow. |
 | A picture again a few minutes after going black | Windows' own screensaver is starting on top of the black screen. The Screensaver tab names it and has a button to switch it off, and the health check says so too. |
 | Nothing happens when idle | Check the schedule, the snooze timer, and that the pause-when-busy rules are not matching something in the foreground. |
