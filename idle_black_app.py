@@ -36,7 +36,7 @@ except Exception:
     pystray = Image = ImageDraw = None  # no tray icon, and make_tray_image knows not to try drawing one
 
 APP_NAME = "OLED Screensaver"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 APP_AUTHOR = "Delay"
 
 FROZEN = getattr(sys, "frozen", False)  # True when running as a packaged .exe
