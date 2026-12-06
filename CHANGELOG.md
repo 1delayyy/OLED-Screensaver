@@ -9,7 +9,7 @@ right, the split between those builds is not.
 
 ---
 
-## Unreleased
+## 1.10.6 — 6 December 2026
 
 ### Added
 
