@@ -79,7 +79,7 @@ DEFAULTS = {"minutes": 3, "enabled": True, "we_dir": "", "startup": False,
             "watch_wallpaper": True,
             "panel_type": "auto",  # from older versions: one panel answer used for every screen
             "display_model": "", "display_model_target": "",
-            "black_screen": "", "panel_overrides": {}, "panel_split_note": False,
+            "black_screen": "", "panel_overrides": {}, "panel_split_note": False, "screen_notes": {},
             "display_models": {}, "display_models_seeded": False,
             "screensaver_saved": None}  # what Windows' own screensaver was set to before this app switched it off
 
@@ -171,7 +171,7 @@ def save_settings(s):
 
 PORTABLE_SKIP = {"we_dir", "window_size", "display", "restore_choice", "restore_mode", "display_model",
                  "display_model_target", "black_screen", "panel_overrides", "panel_split_note",
-                 "display_models", "screensaver_saved"}  # specific to one PC
+                 "display_models", "screensaver_saved", "screen_notes"}  # specific to one PC
 RANGES = {"minutes": (1, 10), "sleep_minutes": (1, 240), "ui_scale": (70, 200), "taskbar_opacity": (0, 100),
           "taskbar_fade_level": (5, 100), "fade_seconds": (1, 10), "schedule_minutes": (1, 60)}
 CHOICES = {"schedule_mode": ("different", "only"), "panel_type": ("auto", "oled", "lcd")}
@@ -2430,6 +2430,62 @@ def panel_mode(settings, info):
     return clean_panel_overrides(settings.get("panel_overrides")).get(display_signature(info), "auto")
 
 
+def valid_date(text):
+    """A 'YYYY-MM-DD' that is a real day, or False. Anything else is not a date and is not kept as one."""
+    try:
+        time.strptime(str(text), "%Y-%m-%d")
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def clean_screen_notes(raw):
+    """The purchase dates and serial numbers you typed, each kept against the screen it was typed for. A date
+    that is not a real day is forgotten rather than carried: the care log must never claim an age it cannot
+    stand behind."""
+    clean = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            bought = value.get("bought", "")
+            serial = value.get("serial", "")
+            bought = bought.strip()[:10] if isinstance(bought, str) else ""
+            serial = serial.strip()[:40] if isinstance(serial, str) else ""
+            if bought and not valid_date(bought):
+                bought = ""
+            if bought or serial:
+                clean[key[:24]] = {"bought": bought, "serial": serial}
+    return clean
+
+
+def panel_age_months(bought, today=None):
+    """Whole months between a 'YYYY-MM-DD' purchase date and today (or a given (year, month, day)), or None when
+    the date is missing, unusable or in the future."""
+    if not bought:
+        return None
+    try:
+        year, month, day = (int(part) for part in bought.split("-"))
+    except (ValueError, TypeError):
+        return None
+    ty, tm, td = time.localtime()[:3] if today is None else today
+    months = (ty - year) * 12 + (tm - month)
+    if td < day:
+        months -= 1
+    return months if months >= 0 else None
+
+
+def age_words(months):
+    """A whole number of months as a person reads it."""
+    years, rest = divmod(months, 12)
+    if not years:
+        return "under a month" if rest == 0 else f"about {rest} month" + ("s" if rest > 1 else "")
+    out = f"about {years} year" + ("s" if years > 1 else "")
+    if rest:
+        out += f" {rest} month" + ("s" if rest > 1 else "")
+    return out
+
+
 def clean_display_models(raw):
     """The model numbers you typed in, each kept against the screen it was typed for."""
     clean = {}
@@ -3384,6 +3440,28 @@ class App:
         # the button goes under the box rather than beside it: entry plus button is wider than a half-width card
         self.button(card, "Find instructions", self.on_display_option).pack(
             anchor="w", pady=(self.pixels(4), 0))
+        row = self.row(card)
+        row.pack(fill="x", pady=(self.pixels(8), 0))
+        self.label(row, "Bought on:").pack(side="left")
+        self.bought_var = tk.StringVar()
+        bought_entry = self.entry_for(row, self.bought_var)
+        bought_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        bought_entry.bind("<FocusOut>", lambda e: self.on_screen_notes())
+        bought_entry.bind("<Return>", lambda e: self.on_screen_notes())
+        self.tip(bought_entry, "When you bought the screen chosen above, as 2024-03-15. Most makers count warranty "
+                               "from the purchase date, and any claim should carry it. The Stats tab turns it into "
+                               "the panel's age.")
+        row = self.row(card)
+        row.pack(fill="x", pady=(self.pixels(8), 0))
+        self.label(row, "Serial number:").pack(side="left")
+        self.serial_var = tk.StringVar()
+        serial_entry = self.entry_for(row, self.serial_var)
+        serial_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        serial_entry.bind("<FocusOut>", lambda e: self.on_screen_notes())
+        serial_entry.bind("<Return>", lambda e: self.on_screen_notes())
+        self.tip(serial_entry, "The serial printed on the back or shown in the maker's software. It stays in your "
+                               "settings file next to the model number and never leaves this PC; the claim guide "
+                               "on this tab says what to do with it.")
 
         card = self.card(display_tab, "Advice for this monitor")
         holder = self.row(card)
@@ -3465,6 +3543,14 @@ class App:
                                            "display is switched off.", muted=True)
         self.stats_note.pack(anchor="w", pady=(8, 0))
         self.button(card, "Reset statistics", self.reset_stats).pack(anchor="w", pady=(10, 0))
+
+        card = self.card(stats_tab, "Panel care log", column="wide")
+        self.care_view = self.label(card, "", mono=True)
+        self.care_view.pack(anchor="w")
+        self.care_note = self.label(card, "Ages come from the 'Bought on' dates on the Screens tab; lit hours are "
+                                          "this app's own count, reset by 'Reset lit hours'. The reminder at 250 "
+                                          "hours is when a pixel-clean cycle is due.", muted=True)
+        self.care_note.pack(anchor="w", pady=(8, 0))
 
         # ----- App tab -----
         card = self.card(app_tab, "Wallpaper Engine")
@@ -4436,6 +4522,31 @@ class App:
             if d:
                 lines.append(row(time.strftime("%a %d %b", time.localtime(ts)), d["on"], d["black"]))
         self.set_text(self.stats_view, "\n".join(lines))
+        self.set_text(self.care_view, "\n".join(self.care_lines()))
+
+    def care_lines(self):
+        """One line per screen for the Stats tab's care log: which screen it is, what kind of panel, how old the
+        purchase date says it is, and how long this app has seen it lit."""
+        if not self._displays:
+            return ["Windows hasn't told this app about any screen yet."]
+        notes = clean_screen_notes(self.s.get("screen_notes"))
+        rest = self.stats.get("rest", {})
+        kind_words_for = {"woled": "WOLED", "qd-oled": "QD-OLED", "oled": "OLED", "lcd": "LCD"}
+        lines = []
+        for info in self._displays:
+            kind = panel_verdict(info, self.typed_model_for(info) or info.get("name", ""),
+                                 panel_mode(self.s, info))["kind"]
+            months = panel_age_months(notes.get(display_signature(info), {}).get("bought", ""))
+            age = "date unknown" if months is None else age_words(months) + " old"
+            hours = rest.get(display_signature(info), 0.0)
+            # short lines on purpose: the care log is a mono table like the screen-time one, and at Text size 140%
+            # a long line wraps under itself instead of sitting beside its own column
+            lines.append(f"Display {info.get('number', '?')} - {display_title(info)} "
+                         f"({kind_words_for.get(kind, kind or 'unknown')})")
+            lines.append(f"  {age} - lit {hours:.0f} h")
+            if hours >= REST_REMINDER_HOURS:
+                lines.append("  the pixel-clean reminder is due")
+        return lines
 
     def save_stats(self):
         days = self.stats["days"]
@@ -5355,6 +5466,10 @@ class App:
         self.panel_var.set(next((label for k, label in self.panel_modes if k == key), self.panel_modes[0][1]))
         if reload_box:
             self.set_model_box(self.typed_model_for(info))
+            note = (clean_screen_notes(self.s.get("screen_notes")).get(display_signature(info), {})
+                    if info else {})
+            self.bought_var.set(note.get("bought", ""))
+            self.serial_var.set(note.get("serial", ""))
         if not info:
             self.panel_note.configure(text="Windows hasn't told this app about any monitor yet - press Detect again.")
             return
@@ -5605,6 +5720,19 @@ class App:
         self.s["panel_overrides"] = overrides
         self.s["panel_split_note"] = True  # you've used the per-screen answers, so stop explaining them
         self.on_display_option()
+
+    def on_screen_notes(self):
+        """Keep the purchase date and the serial against the chosen screen; empty means unknown again."""
+        info = self._target_display()
+        notes = clean_screen_notes(self.s.get("screen_notes"))
+        if info:  # nothing detected means there is no screen to attach the notes to
+            bought = self.bought_var.get().strip()[:10]
+            serial = self.serial_var.get().strip()[:40]
+            notes.pop(display_signature(info), None)
+            if bought or serial:
+                notes[display_signature(info)] = {"bought": bought, "serial": serial}
+            self.s["screen_notes"] = notes
+            self.on_change()
 
     def refresh_display_info(self):
         """Read the brand and model of the connected monitors from Windows and show the advice."""

@@ -9,6 +9,17 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Added
+
+- **A panel care log.** The Screens tab's monitor card takes **Bought on** and **Serial number** per screen, and
+  the Stats tab's **Panel care log** turns them into one line per screen: what kind of panel it is, how old the
+  purchase date says it is, and how long this app has seen it lit, with the 250-hour pixel-clean reminder flagged
+  when it is due. A date that is not a real day is forgotten rather than carried into an age.
+
+---
+
 ## 1.10.2 — 6 December 2026
 
 ### Added

@@ -41,7 +41,10 @@ press a key. Nothing about Windows' own screensaver is touched.
   screen's brand and model, because those pages move and differ by country.
 - **Names the kind of OLED where the maker does.** Where a model's own spec sheet says WOLED or QD-OLED - ASUS's and
   Dell's sheets, matched word for word - the app says so and writes down where it read it; where nothing says, it
-  calls it an OLED and says it will not guess, and **Its panel is** lets you tell it per screen.
+  calls it an OLED and says it will not guess, and **Its panel is** lets you tell it per screen. **Bought on** and
+  **Serial number** per screen feed the Stats tab's **Panel care log**: what kind of panel each screen is, how old
+  the purchase date says it is, and how long this app has seen it lit, with the 250-hour reminder flagged when it
+  is due.
 - **Says which screen is which, and how it is being driven.** **Show screen numbers** puts each screen's Windows
   number on that screen for a few seconds, so the drop-downs can be matched to the real screens. The **Resolution
   and refresh** card says what Windows is really running the chosen screen at, against the most it can do - worked

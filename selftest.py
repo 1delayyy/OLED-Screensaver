@@ -775,7 +775,27 @@ def main():
         check("a running media app is a reason to stay out of the way",
               "spotify" in (with_player or "") and "media app" not in (without_player or ""),
               f"{with_player} against {without_player}")
-        check("the media-app probe answers without raising", module.media_app_running() in (None, str))
+        probe = module.media_app_running()
+        check("the media-app probe answers without raising", probe is None or isinstance(probe, str), repr(probe))
+        check("a purchase date becomes a panel age a person reads",
+              module.panel_age_months("2024-03-15", (2026, 12, 6)) == 32
+              and module.age_words(32) == "about 2 years 8 months"
+              and module.panel_age_months("2030-01-01", (2026, 12, 6)) is None
+              and module.panel_age_months("not a date", (2026, 12, 6)) is None
+              and module.panel_age_months("", (2026, 12, 6)) is None)
+        check("screen notes keep usable dates and serials only",
+              module.clean_screen_notes({"SIG": {"bought": "2024-03-15", "serial": " ABC "},
+                                         "JUNK": {"bought": "yesterday", "serial": ""},
+                                         5: {"bought": "2024-01-01"}})
+              == {"SIG": {"bought": "2024-03-15", "serial": "ABC"}})
+        if app._displays:
+            app.s["screen_notes"] = {module.display_signature(app._displays[0]): {"bought": "2024-03-15",
+                                                                                 "serial": ""}}
+            app.update_stats_view(force=True)
+            care = str(app.care_view.cget("text"))
+            check("the care log says the panel's age and how long it has been lit",
+                  "months old" in care and "lit" in care, " | ".join(care.splitlines()[:1]))
+            app.s["screen_notes"] = {}
         pill = {}
         for key in ("sakura", "ai"):  # the pill's colour is owned by set_chip, not by the widget walker
             app.theme_var.set(app._theme_label(key))
