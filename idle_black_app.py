@@ -1172,9 +1172,11 @@ def media_app_running():
     if not psapi.EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(needed)):
         return None
     for pid in pids[: needed.value // ctypes.sizeof(wintypes.DWORD)]:
-        name = exe_name(pid).lower() if pid else ""  # the array hands back plain ints, not c objects
-        if name in MEDIA_PLAYERS:
-            return name
+        name = exe_name(pid) if pid else ""  # the array hands back plain ints, not c objects
+        # exe_name keeps the .exe and the lower case; the list is written without the ending, so both forms match
+        base = os.path.splitext(name)[0]
+        if name in MEDIA_PLAYERS or base in MEDIA_PLAYERS:
+            return base
     return None
 
 
