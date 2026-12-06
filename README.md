@@ -24,6 +24,14 @@ press a key. Nothing about Windows' own screensaver is touched.
   Only the OLED screens get the makers' care steps - panel cleaning, pixel shift, logo dimming - and a model number
   or "this one is an OLED" answer you type belongs to that one screen, not to all of them. Plus how many hours have
   been spent black versus on.
+- **Counts the hours each screen has been lit**, and says something at 250 hours so its pixel-clean cycle does not
+  slip past unnoticed - **Reset lit hours** clears the count once the cycle has run. **Check my panel for burn-in**
+  covers the chosen screen with white, grey and black for three seconds each, to look for spots; it is a look, not
+  a fix, and the monitor's own cycle is the fix.
+- **Says which screen is which, and how it is being driven.** **Show screen numbers** puts each screen's Windows
+  number on that screen for a few seconds, so the drop-downs can be matched to the real screens. The **Resolution
+  and refresh** card says what Windows is really running the chosen screen at, against the most it can do - worked
+  out from Windows' own list of modes, because a monitor's own data does not always describe its panel.
 - **Eight colour schemes** to pick from in the Taskbar & looks tab: the plain dark and light it started with (Sumi 墨
   and Paper 和紙) plus six dark ones named after Japanese colours - Sakura 桜, Matcha 抹茶, Ai 藍, Kintsugi 金継ぎ,
   Momiji 紅葉 and Fuji 藤. Each carries the same set of colours, the tray icon takes the chosen theme's accent, and

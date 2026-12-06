@@ -171,6 +171,17 @@ def widgets_in_page(app):
     return count(canvas)
 
 
+def button_words(widget):
+    """The text of every button inside a widget, found by walking its children. Used to check that a page offers
+    what it should - without pressing anything, because some of those buttons would put a window on your screen."""
+    found = []
+    for child in widget.winfo_children():
+        if child.winfo_class() == "TButton":
+            found.append(str(child.cget("text")))
+        found += button_words(child)
+    return found
+
+
 def layout_checks(app, root):
     """Measure the page that is showing right now: does any card want more width than its column gives it, does
     any heading have to wrap, and does any table lose a column to wrapping? All three mean the columns are too
@@ -925,6 +936,79 @@ def main():
         if app._displays:
             check("the Screens tab says what it read from the screen you picked",
                   "What this app reads in" in app.panel_note.cget("text"), app.panel_note.cget("text")[:50])
+
+        # the four things the Screens tab can now do. Their helpers and buttons are checked here; the windows they
+        # would put on your screens are never opened by a test, because they would flash the room.
+        plan = module.test_pattern_plan()
+        check("the burn-in check is white, then grey, then black, each for a few seconds",
+              [colour for colour, _ in plan] == ["white", "grey", "black"] and all(seconds > 0 for _, seconds in plan)
+              and all(colour in module.PATTERN_COLORS for colour, _ in plan), str(plan))
+        mons = module.list_monitors()
+        plans = module.screen_number_plans()
+        check("every screen has a place for its number to land, before anything is shown",
+              len(plans) == len(mons) and all(w > 0 and h > 0 for _n, _x, _y, w, h, _p in plans)
+              and sum(1 for row in plans if row[-1]) == sum(1 for m in mons if m["primary"]),
+              f"{len(plans)} plan(s) for {len(mons)} screen(s)")
+        check("Windows says what every connected screen is running at right now",
+              all(module.current_mode(m["device"]) for m in mons), f"{len(mons)} screen(s)")
+        check("each screen's mode is judged against Windows' own list of modes, not the monitor's data",
+              all(isinstance(module.mode_verdict(m["device"]), list) for m in mons), f"{len(mons)} screen(s)")
+        screens_index = next(i for i, t in enumerate(app.tabs.tabs()) if app.tabs.tab(t, "text") == "Screens")
+        app.tabs.select(screens_index)
+        app.on_tab_changed()
+        settle(root)
+        words = button_words(app._pages["Screens"][1])
+        missing = [w for w in ("Show screen numbers", "Check my panel for burn-in", "Reset lit hours",
+                               "Open display settings") if w not in words]
+        check("the Screens tab offers all four new buttons, and the test has not pressed any of them",
+              not missing, ", ".join(missing) or f"{len(words)} buttons on the page")
+        if app._target_display():
+            check("the mode card says what the chosen screen is running at",
+                  "is running at" in str(app.mode_note.cget("text")), str(app.mode_note.cget("text"))[:60])
+
+        # the pixel-care hours: counted while lit, said on the Screens tab, and put back as they were
+        info = app._target_display()
+        if info:
+            sig = module.display_signature(info)
+            rest = app.stats.setdefault("rest", {})
+            saved_rest = rest.get(sig)
+            try:
+                rest[sig] = 0.0
+                app._last_stat_t = time.monotonic() - 2.0  # two lit seconds since the last tick
+                app.record_time(time.monotonic())
+                grew = float(rest.get(sig, 0.0))
+                check("lit seconds are counted against the chosen screen's pixel-clean hours",
+                      0 < grew < 0.01, f"{grew:.5f} hours in two seconds")
+                rest[sig] = module.REST_REMINDER_HOURS + 5
+                app.refresh_screen_status()
+                over = str(app.rest_note.cget("text"))
+                rest[sig] = 1.0
+                app.refresh_screen_status()
+                under = str(app.rest_note.cget("text"))
+                check("the pixel-care line says when the reminder has passed and when it has not",
+                      "past the" in over and "Reset lit hours" in over and "more to go" in under,
+                      f"{over[:44]!r} | {under[:44]!r}")
+            finally:
+                if saved_rest is None:
+                    rest.pop(sig, None)
+                else:
+                    rest[sig] = saved_rest
+                app.refresh_screen_status()
+
+        # an old statistics file has no pixel-care hours; loading it must not break, and the hours start empty
+        stats_file = module.STATS_FILE  # the app's own file, which for a test run is in the temp folder
+        kept_stats = stats_file.read_text(encoding="utf-8") if stats_file.exists() else None
+        try:
+            stats_file.write_text(json.dumps({"days": {"2026-12-01": {"on": 3600.0, "black": 60.0}}}),
+                                  encoding="utf-8")
+            moved = module.load_stats()
+            check("an old statistics file with no pixel-care hours loads, with the hours empty",
+                  moved.get("rest") == {} and "2026-12-01" in moved.get("days", {}), str(moved)[:60])
+        finally:
+            if kept_stats is None:
+                stats_file.unlink(missing_ok=True)
+            else:
+                stats_file.write_text(kept_stats, encoding="utf-8")
         app.refresh_details()
         details = app.details_text.get("1.0", "end")
         check("the Details page fills itself in", len(details) > 300 and "events this session" in details,

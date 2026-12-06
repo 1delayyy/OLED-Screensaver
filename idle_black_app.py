@@ -841,6 +841,119 @@ def list_monitors():
     return result
 
 
+# DEVMODEW is the block Windows fills with a screen's current mode. The device and form names are wide characters,
+# so they are 64 bytes each, and the fields run on in order - dmPelsWidth lands at byte 172, which is where Windows
+# puts it (checked against two real screens). The trailing fields are kept so the block is the whole structure and
+# nothing can be written past its end; only the pixel size and the refresh rate below are ever read.
+class DEVMODEW(ctypes.Structure):
+    _fields_ = [("dmDeviceName", ctypes.c_wchar * 32), ("dmSpecVersion", ctypes.c_ushort),
+                ("dmDriverVersion", ctypes.c_ushort), ("dmSize", ctypes.c_ushort), ("dmDriverExtra", ctypes.c_ushort),
+                ("dmFields", ctypes.c_uint), ("dmPositionX", ctypes.c_long), ("dmPositionY", ctypes.c_long),
+                ("dmDisplayOrientation", ctypes.c_uint), ("dmDisplayFixedOutput", ctypes.c_uint),
+                ("dmColor", ctypes.c_short), ("dmDuplex", ctypes.c_short), ("dmYResolution", ctypes.c_short),
+                ("dmTTOption", ctypes.c_short), ("dmCollate", ctypes.c_short), ("dmFormName", ctypes.c_wchar * 32),
+                ("dmLogPixels", ctypes.c_ushort), ("dmBitsPerPel", ctypes.c_uint), ("dmPelsWidth", ctypes.c_uint),
+                ("dmPelsHeight", ctypes.c_uint), ("dmDisplayFlags", ctypes.c_uint),
+                ("dmDisplayFrequency", ctypes.c_uint), ("dmICMMethod", ctypes.c_uint), ("dmICMIntent", ctypes.c_uint),
+                ("dmMediaType", ctypes.c_uint), ("dmDitherType", ctypes.c_uint), ("dmReserved1", ctypes.c_uint),
+                ("dmReserved2", ctypes.c_uint), ("dmPanningWidth", ctypes.c_uint), ("dmPanningHeight", ctypes.c_uint)]
+
+
+user32.EnumDisplaySettingsW.argtypes = [wintypes.LPCWSTR, ctypes.c_uint, ctypes.POINTER(DEVMODEW)]
+user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+ENUM_CURRENT_SETTINGS = 0xFFFFFFFF  # -1 as an unsigned: the mode Windows is running right now
+
+
+def current_mode(device):
+    """(width, height, refresh Hz) of the mode Windows is actually running on one screen, or None if it can't say.
+    This is what the screen is doing now - not what the monitor is capable of, which is what EDID says."""
+    if not device:
+        return None
+    mode = DEVMODEW()
+    mode.dmSize = ctypes.sizeof(mode)
+    if not user32.EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, ctypes.byref(mode)):
+        return None
+    width, height, hz = int(mode.dmPelsWidth), int(mode.dmPelsHeight), int(mode.dmDisplayFrequency)
+    if not width or not height:
+        return None
+    return width, height, hz or None
+
+
+def screen_modes(device):
+    """Every mode Windows offers for one screen, as [(width, height, hz), ...]. Worked out by asking Windows for
+    them one after another, because a monitor's own EDID does not always describe what the panel can really do - one
+    real OLED here lists a 1080p mode first and runs above the refresh its EDID claims. Bounded, so a driver that
+    misbehaves cannot make this loop forever."""
+    if not device:
+        return []
+    modes, mode = [], DEVMODEW()
+    # Windows lists the modes smallest-first, so the big ones sit near the end: a real 1440p screen here had over
+    # six hundred. The cap only stops a driver that never says 'that is all'; the loop ends when Windows runs out.
+    for index in range(2000):
+        mode.dmSize = ctypes.sizeof(mode)
+        if not user32.EnumDisplaySettingsW(device, index, ctypes.byref(mode)):
+            break
+        if mode.dmDisplayFlags & 1:  # interlaced: not something a desktop wants
+            continue
+        width, height, hz = int(mode.dmPelsWidth), int(mode.dmPelsHeight), int(mode.dmDisplayFrequency)
+        if width and height:
+            modes.append((width, height, hz or 0))
+    return modes
+
+
+def mode_verdict(device):
+    """How Windows is driving one screen, set against what it could drive: the sentences to show after the card's
+    line saying what is running now, empty when nothing is worth saying. Both ceilings come from Windows' own mode
+    list for the screen, never from the monitor's EDID - one real OLED here does not even list its own resolution."""
+    current = current_mode(device)
+    modes = screen_modes(device)
+    if not current or not modes:
+        return []
+    width, height, hz = current
+    lines = []
+    big_w, big_h = max(((m[0], m[1]) for m in modes), key=lambda wh: wh[0] * wh[1])
+    if width * height < big_w * big_h:
+        lines.append(f"But this screen can go up to {big_w}x{big_h}.")
+    at_this_size = [m[2] for m in modes if m[0] == width and m[1] == height]
+    top = max(at_this_size) if at_this_size else 0
+    if hz and top and hz < top:
+        lines.append(f"And at {width}x{height} it can go up to {top} Hz - Windows has it set to {hz} Hz.")
+    return lines
+
+
+def open_display_settings():
+    """Open Windows' own 'Display' settings page, where the resolution and refresh rate are chosen."""
+    try:
+        os.startfile("ms-settings:display")
+        return True
+    except OSError:
+        return False
+
+
+# How many lit hours before this app suggests running an OLED panel's pixel-clean cycle. A round guide, not a
+# manufacturer's figure: the reminder tells the person to check their own manual, because panels differ.
+REST_REMINDER_HOURS = 250
+
+# The burn-in check, as (colour, seconds): full white to spot dark spots, mid grey to see unevenness, then black to
+# spot ones stuck bright. Kept as data so a test can read it without flashing anybody's screen.
+TEST_PATTERN = (("white", 3.0), ("grey", 3.0), ("black", 3.0))
+
+# Fixed colours for the burn-in check, whatever the theme is: a panel test has to show true white, true grey and
+# true black, or it is not testing anything. The theme table is for the interface, not for this.
+PATTERN_COLORS = {"white": "#ffffff", "grey": "#808080", "black": "#000000"}
+
+
+def test_pattern_plan():
+    """What 'Check my panel for burn-in' shows, in order: [(colour, seconds), ...]."""
+    return list(TEST_PATTERN)
+
+
+def screen_number_plans():
+    """Where each screen's number goes when 'Show screen numbers' is pressed: [(display number, x, y, width, height,
+    primary), ...], straight from Windows' list of monitors, so the number lands on the screen it names."""
+    return [(display_number(m, 0), m["x"], m["y"], m["w"], m["h"], bool(m["primary"])) for m in list_monitors()]
+
+
 def display_number(m, fallback):
     """Windows' own number for a display - the n in DISPLAYn, which Settings shows as 'Display n'."""
     match = re.search(r"(?i)DISPLAY(\d+)", str(m.get("device", "")))
@@ -1397,10 +1510,12 @@ def load_stats():
     try:
         data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
         if isinstance(data.get("days"), dict):
+            if not isinstance(data.get("rest"), dict):  # older files have no rest hours; start them empty
+                data["rest"] = {}
             return data
     except (OSError, ValueError, AttributeError):
         pass
-    return {"days": {}}
+    return {"days": {}, "rest": {}}
 
 
 def format_duration(seconds):
@@ -2800,6 +2915,9 @@ class App:
         self._displays_loaded = False
         self._model_job = None         # the pending 'you stopped typing' update
         self._showing_saved_model = False  # true while the box is filled from settings, not from your typing
+        self._pattern = False          # the burn-in test pattern is covering a screen right now
+        self._pattern_win = None       # the window it is drawn in
+        self._number_windows = []      # the 'which screen is which' windows
         root.title("OLED Screensaver")
         root.resizable(True, True)
         root.protocol("WM_DELETE_WINDOW", self.hide_window)  # X = hide, Quit button = exit
@@ -3064,6 +3182,11 @@ class App:
         self.black_hint = self.label(card, "Press Test now (bottom of the window) to see which screen goes black.",
                                       muted=True)
         self.black_hint.pack(anchor="w", pady=(4, 0))
+        self.button(card, "Show screen numbers", self.show_screen_numbers).pack(
+            anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.why(card, "Windows numbers its screens (Display 1, Display 2, ...) and this app's drop-downs use those "
+                       "numbers. This puts each screen's own number on that screen for a few seconds, so you can see "
+                       "which is which before choosing one above.")
 
         card = self.card(display_tab, "My monitor",
                          "Choose a screen; this app works out what kind of panel it is and shows that maker's care "
@@ -3118,7 +3241,30 @@ class App:
         self.button(card, "Look up my manual", self.lookup_manual).pack(anchor="w", pady=(self.pixels(4), 0))
         self.button(card, "Apply recommended settings", self.apply_recommended).pack(anchor="w",
                                                                                      pady=(self.pixels(4), 0))
+        self.rest_note = self.label(card, "", muted=True)
+        self.rest_note.pack(anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.pattern_btn = self.button(card, "Check my panel for burn-in", self.run_test_pattern)
+        self.pattern_btn.pack(anchor="w", pady=(self.pixels(4), 0))
+        self.button(card, "Reset lit hours", self.reset_rest_hours).pack(anchor="w", pady=(self.pixels(4), 0))
+        self.why(card, f"OLED panels can hold a faint image if the same things stay on screen for days. Most "
+                       f"monitors run a 'pixel clean' or 'panel refresh' cycle from their own menu - your manual "
+                       f"says when and how. This app counts how long each screen has been lit and says something "
+                       f"at {REST_REMINDER_HOURS} hours. 'Check my panel for burn-in' covers the chosen screen "
+                       f"with white, then grey, then black for three seconds each: dark spots show on white, "
+                       f"uneven patches on grey, and spots stuck bright on black. It is a look, not a fix - the "
+                       f"monitor's own cycle is the fix.")
         self.refresh_display_choices()
+
+        card = self.card(display_tab, "Resolution and refresh",
+                         "The resolution and refresh rate Windows is really running, against the most this screen "
+                         "can do.")
+        self.mode_note = self.label(card, "", muted=True)
+        self.mode_note.pack(anchor="w")
+        self.button(card, "Open display settings", self.open_display_settings_clicked).pack(
+            anchor="w", pady=(self.pixels(self.ROW_GAP), 0))
+        self.why(card, "These figures come from Windows' own list of modes for the screen, not from the monitor's "
+                       "own data - a monitor's data does not always describe what the panel can really do. If "
+                       "something here looks wrong, check it against Display settings first.")
 
         # ----- Stats tab -----
         # wide on purpose: the table's last column is mono text, and in a half-width card it wraps under its own
@@ -3823,8 +3969,10 @@ class App:
         elif selected == str(self.display_tab):
             if self._displays_loaded:
                 self.render_display_report()  # what is switched on in the app may have changed
+                self.refresh_screen_status()  # the lit-hours line and the mode card, for the screen chosen now
+                self.refresh_mode_note()
             else:
-                self.refresh_display_info()
+                self.refresh_display_info()  # this ends by refreshing both of those itself
         self.need_wraps()  # a page shown for the first time now has real widths to wrap its text into
 
     def refresh_details(self):
@@ -4053,9 +4201,16 @@ class App:
             day = self.stats["days"].setdefault(time.strftime("%Y-%m-%d"), {"on": 0.0, "black": 0.0})
             day[state] += dt
             self._sess[state] += dt
+            if state == "on":  # lit time is burn-in time: count it against each screen's pixel-clean reminder
+                rest = self.stats.setdefault("rest", {})
+                for info in self._displays:
+                    signature = display_signature(info)
+                    rest[signature] = rest.get(signature, 0.0) + dt / 3600.0
         if now - self._last_stat_save >= 60:
             self._last_stat_save = now
             self.save_stats()
+            if self.tabs.select() == str(self.display_tab):
+                self.refresh_screen_status()  # the lit-hours line should keep up while it is being looked at
         self.update_stats_view(now)
 
     def update_stats_view(self, now=None, force=False):
@@ -4095,18 +4250,21 @@ class App:
         days = self.stats["days"]
         for old in sorted(days)[:-90]:  # keep about three months
             days.pop(old, None)
+        rest = self.stats.setdefault("rest", {})
         try:
             STATS_FILE.write_text(json.dumps({"days": {k: {"on": round(v["on"]), "black": round(v["black"])}
-                                                      for k, v in days.items()}}), encoding="utf-8")
+                                                       for k, v in days.items()},
+                                              "rest": {k: round(v, 2) for k, v in rest.items()}}), encoding="utf-8")
         except OSError:
             pass
 
     def reset_stats(self):
         if messagebox.askyesno("Reset statistics", "Delete all recorded screen time?"):
-            self.stats = {"days": {}}
+            self.stats = {"days": {}, "rest": {}}
             self._sess = {"on": 0.0, "black": 0.0}
             self.save_stats()
             self.update_stats_view()
+            self.refresh_screen_status()
 
     # ----- choosing which wallpaper to go back to -----
     def set_text(self, widget, text):
@@ -5043,6 +5201,168 @@ class App:
         """A different screen was chosen: show that screen's own answers, and remember which one you're on."""
         self.sync_panel_choice()
         self.on_change()
+        self.refresh_screen_status()
+        self.refresh_mode_note()
+
+    # ---------- the four things the Screens tab can do for you ----------
+    def show_screen_numbers(self):
+        """Put each screen's own Windows number on that screen for a few seconds, so the drop-downs can be matched
+        to the real screens. Nothing is changed and nothing is moved; the windows close themselves."""
+        self.close_number_windows()
+        plans = screen_number_plans()
+        if not plans:
+            self.set_status("Windows hasn't told this app about any screen yet - press Detect again.")
+            return
+        t = self.theme
+        try:
+            for number, x, y, w, h, primary in plans:
+                win = tk.Toplevel(self.root)
+                win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                win.configure(bg=t["bg"], highlightthickness=2, highlightbackground=t["accent"])
+                wide, high = 340, 160
+                win.geometry(f"{wide}x{high}+{x + (w - wide) // 2}+{y + (h - high) // 2}")
+                tk.Label(win, text=f"Display {number}", bg=t["bg"], fg=t["accent"],
+                         font=self._font_for(26, bold=True)).pack(pady=(self.pixels(22), 0))
+                if primary:
+                    tk.Label(win, text="main screen", bg=t["bg"], fg=t["muted"],
+                             font=self._font_for(10)).pack()
+                self._number_windows.append(win)
+        except Exception:
+            log_error("showing the screen numbers")
+            self.close_number_windows()
+            return
+        self.root.after(6000, self.close_number_windows)
+        self.set_status("Screen numbers shown for a few seconds.")
+
+    def close_number_windows(self):
+        for win in self._number_windows:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+        self._number_windows = []
+
+    def run_test_pattern(self):
+        """Cover the chosen screen with the burn-in check - white, then grey, then black - or stop it if it is
+        already running. Asked first, because a screen going white without warning startles anyone who did not
+        ask for it."""
+        if self._pattern:
+            self.cancel_test_pattern()
+            self.set_status("Burn-in check stopped.")
+            return
+        info = self._target_display()
+        device = info.get("gdi", "") if info else ""
+        mons = list_monitors()
+        mon = (next((m for m in mons if m["device"] == device), None)
+               or next((m for m in mons if m["primary"]), None)
+               or (mons[0] if mons else None))
+        if mon is None:
+            self.set_status("Windows hasn't told this app about any screen yet - press Detect again.")
+            return
+        if not messagebox.askyesno(APP_NAME, "Cover the screen with white, then grey, then black, three seconds "
+                                             "each, to look for burn-in?\n\nDark spots show on white, uneven "
+                                             "patches on grey, and spots stuck bright on black. This is a look, "
+                                             "not a fix - the monitor's own pixel-clean cycle is the fix. Press "
+                                             "the button again to stop."):
+            return
+        try:
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg=PATTERN_COLORS[test_pattern_plan()[0][0]])
+            win.geometry(f"{mon['w']}x{mon['h']}+{mon['x']}+{mon['y']}")
+        except Exception:
+            log_error("starting the burn-in check")
+            return
+        self._pattern = True
+        self._pattern_win = win
+        self._pattern_idx = 0
+        self.pattern_btn.config(text="Stop the burn-in check")
+        self.set_status("Burn-in check running - the screen cycles white, grey, black.")
+        self._pattern_step()
+
+    def _pattern_step(self):
+        if not self._pattern or self._pattern_win is None:
+            return
+        plan = test_pattern_plan()
+        color, seconds = plan[self._pattern_idx]
+        try:
+            self._pattern_win.configure(bg=PATTERN_COLORS[color])
+        except tk.TclError:  # the window has gone: the app is closing, or the screen changed under it
+            self.cancel_test_pattern()
+            return
+        self._pattern_idx += 1
+        wait = int(seconds * 1000)
+        if self._pattern_idx >= len(plan):
+            self.root.after(wait, self.cancel_test_pattern)
+        else:
+            self.root.after(wait, self._pattern_step)
+
+    def cancel_test_pattern(self):
+        self._pattern = False
+        win, self._pattern_win = self._pattern_win, None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+        self.pattern_btn.config(text="Check my panel for burn-in")
+
+    def refresh_screen_status(self):
+        """The pixel-care line under the advice buttons: how long the chosen screen has been lit, and whether it
+        is time for its pixel-clean cycle."""
+        info = self._target_display()
+        if not info:
+            self.set_text(self.rest_note, "Detect a screen first, and this app can start counting its lit hours.")
+            return
+        hours = float(self.stats.get("rest", {}).get(display_signature(info), 0.0))
+        if hours >= REST_REMINDER_HOURS:
+            self.set_text(self.rest_note,
+                          f"{display_title(info)} has been lit for {hours:.0f} hours - past the "
+                          f"{REST_REMINDER_HOURS}-hour guide. Run its pixel-clean cycle (your manual says how), "
+                          f"then press Reset lit hours.")
+        else:
+            left = REST_REMINDER_HOURS - hours
+            more = "almost there" if left < 1 else f"about {left:.0f} more to go"
+            self.set_text(self.rest_note,
+                          f"{display_title(info)} has been lit for {hours:.0f} hours. The reminder comes at "
+                          f"{REST_REMINDER_HOURS} - {more}.")
+
+    def reset_rest_hours(self):
+        """Forget the lit hours counted for the chosen screen - for after its pixel-clean cycle has actually run,
+        so the count starts again from where the panel is."""
+        info = self._target_display()
+        if not info:
+            return
+        if not messagebox.askyesno(APP_NAME, f"Forget the lit hours counted for {display_title(info)}?\n\n"
+                                             "Do this after its pixel-clean cycle has run, not before."):
+            return
+        self.stats.setdefault("rest", {}).pop(display_signature(info), None)
+        self.save_stats()
+        self.refresh_screen_status()
+
+    def open_display_settings_clicked(self):
+        if not open_display_settings():
+            self.set_status("Windows would not open its Display settings - open Settings, System, Display "
+                            "yourself.")
+
+    def refresh_mode_note(self):
+        """The 'Resolution and refresh' card: what the chosen screen is running at right now, and whether it could
+        be running at more. It asks Windows, so only when the page is looked at or a screen is picked."""
+        info = self._target_display()
+        device = info.get("gdi", "") if info else ""
+        if not device:
+            self.set_text(self.mode_note, "Windows hasn't told this app about any screen yet - press Detect again.")
+            return
+        current = current_mode(device)
+        if not current:
+            self.set_text(self.mode_note, "Windows won't say what this screen is running at right now.")
+            return
+        width, height, hz = current
+        head = f"{display_title(info)} is running at {width}x{height}" + (f", {hz} Hz." if hz else ".")
+        lines = mode_verdict(device)
+        self.set_text(self.mode_note, head + (" " + " ".join(lines) if lines else " Nothing here needs changing."))
 
     def on_panel_choice(self):
         """Keep this screen's 'its panel is' answer; every other screen keeps its own."""
@@ -5068,6 +5388,8 @@ class App:
         self.adopt_old_display_model()
         self.refresh_display_choices()
         self.render_display_report()
+        self.refresh_screen_status()  # both of these read the list that was just refreshed
+        self.refresh_mode_note()
 
     def adopt_old_display_model(self):
         """An older version kept one model number for every screen. Give it to the screen it was aimed at, so it

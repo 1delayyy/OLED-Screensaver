@@ -9,6 +9,25 @@ right, the split between those builds is not.
 
 ---
 
+## Unreleased
+
+### Added
+
+- **The Screens tab can look after the panel itself.** It counts how long each screen has been lit and says
+  something at 250 hours, so the monitor's own pixel-clean cycle does not slip past unnoticed; **Reset lit hours**
+  clears the count once the cycle has run. **Check my panel for burn-in** covers the chosen screen with white, grey
+  and black for three seconds each - dark spots show on white, uneven patches on grey, spots stuck bright on black.
+  It is a look, not a fix, and it asks before it starts.
+- **It says which screen is which.** **Show screen numbers** puts each screen's own Windows number on that screen
+  for a few seconds, so the drop-downs can be matched to the real screens. Nothing is changed; the windows close
+  themselves.
+- **It checks how Windows is driving each screen.** A new **Resolution and refresh** card says what the chosen
+  screen is running at right now, against the most Windows can drive it at. The ceilings come from Windows' own
+  list of modes for the screen, not from the monitor's data - one real OLED here does not even list its own
+  resolution, so its data cannot be trusted for this.
+
+---
+
 ## 1.8.0 — 5 December 2026
 
 ### Changed
