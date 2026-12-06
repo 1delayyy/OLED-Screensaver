@@ -1,35 +1,83 @@
-"""Creates oled.ico (a white crescent moon on a dark rounded square) using only the standard library.
-build_exe.bat runs this before building the .exe."""
+"""Creates oled.ico: a warm ivory crescent moon resting on an ink tile, with a soft glow around it and a faint
+rim light along the top of the tile. Standard library only - build_exe.bat runs this before building the .exe.
+
+The tile is not flat: it is a vertical gradient from ink to near-black, lit very slightly along the top edge the
+way a bezel catches light, with an ambient glow behind the moon. The crescent is drawn a little fuller than a
+thin sickle because at 16 px a thin one disappears."""
 import struct
 import zlib
 from pathlib import Path
 
 SIZES = (16, 24, 32, 48, 64, 128, 256)
-BACKGROUND = (16, 16, 18)
-MOON = (236, 236, 242)
+TILE_TOP = (27, 27, 33)        # the ink at the top of the tile
+TILE_BOTTOM = (11, 11, 14)     # and the near-black at the bottom
+RIM = (74, 76, 88)             # the faint light a bezel catches along the top edge
+GLOW = (214, 208, 190)         # the warm light the moon spills onto the tile
+MOON = (242, 239, 230)         # the moon itself, ivory rather than clinic white
+
+RADIUS = 0.22                  # corner radius of the rounded square, as a share of the size
+MOON_X, MOON_Y, MOON_R = 0.45, 0.50, 0.30   # the full moon, centred a little left
+BITE_X, BITE_Y, BITE_R = 0.66, 0.42, 0.32   # the circle that bites the crescent out of it: bigger than the moon,
+                                            # so what is left is one clean lune and not a ring with a hole in it
 
 
-def coverage(x, y, size):
-    """(background coverage, moon coverage) for one pixel, using 3x3 sub-samples for smooth edges."""
-    bg = moon = 0
-    radius = size * 0.22                                   # corner radius of the rounded square
-    cx, cy, r1 = size * 0.46, size * 0.52, size * 0.30     # the full moon
-    bx, by, r2 = size * 0.60, size * 0.42, size * 0.27     # the circle that bites the crescent out of it
+def in_tile(px, py, size):
+    """Is this point inside the rounded square?"""
+    radius = size * RADIUS
+    qx, qy = min(px, size - px), min(py, size - py)
+    if qx >= radius or qy >= radius:
+        return True
+    return (radius - qx) ** 2 + (radius - qy) ** 2 <= radius ** 2
+
+
+def is_moon(px, py, size):
+    """Is this point on the crescent itself?"""
+    if (px - size * MOON_X) ** 2 + (py - size * MOON_Y) ** 2 > (size * MOON_R) ** 2:
+        return False
+    return (px - size * BITE_X) ** 2 + (py - size * BITE_Y) ** 2 > (size * BITE_R) ** 2
+
+
+def tile_colour(px, py, size):
+    """The tile under one point: the vertical gradient, plus the bezel's catch-light and the moon's glow."""
+    fall = py / size
+    r = TILE_TOP[0] + (TILE_BOTTOM[0] - TILE_TOP[0]) * fall
+    g = TILE_TOP[1] + (TILE_BOTTOM[1] - TILE_TOP[1]) * fall
+    b = TILE_TOP[2] + (TILE_BOTTOM[2] - TILE_TOP[2]) * fall
+    rim = max(0.0, 1.0 - py / (size * 0.10)) ** 2 * 0.5
+    r += (RIM[0] - r) * rim
+    g += (RIM[1] - g) * rim
+    b += (RIM[2] - b) * rim
+    dist = ((px - size * MOON_X) ** 2 + (py - size * MOON_Y) ** 2) ** 0.5
+    halo = max(0.0, 1.0 - (dist - size * MOON_R) / (size * 0.22)) ** 2 * 0.30 if dist >= size * MOON_R else 0.0
+    r += (GLOW[0] - r) * halo
+    g += (GLOW[1] - g) * halo
+    b += (GLOW[2] - b) * halo
+    return r, g, b
+
+
+def pixel(x, y, size):
+    """(r, g, b, alpha) for one pixel, averaged over 3x3 sub-samples so edges and glow are smooth, or None
+    outside the rounded tile."""
+    total_r = total_g = total_b = 0.0
+    count = 0
     for sy in range(3):
         for sx in range(3):
             px, py = x + (sx + 0.5) / 3, y + (sy + 0.5) / 3
-            qx, qy = min(px, size - px), min(py, size - py)
-            inside = True
-            if qx < radius and qy < radius:                # rounded corner
-                inside = (radius - qx) ** 2 + (radius - qy) ** 2 <= radius ** 2
-            if not inside:
+            if not in_tile(px, py, size):
                 continue
-            bg += 1
-            in_moon = (px - cx) ** 2 + (py - cy) ** 2 <= r1 ** 2
-            bitten = (px - bx) ** 2 + (py - by) ** 2 <= r2 ** 2
-            if in_moon and not bitten:
-                moon += 1
-    return bg / 9, moon / 9
+            count += 1
+            if is_moon(px, py, size):
+                total_r += MOON[0]
+                total_g += MOON[1]
+                total_b += MOON[2]
+            else:
+                r, g, b = tile_colour(px, py, size)
+                total_r += r
+                total_g += g
+                total_b += b
+    if not count:
+        return None
+    return (round(total_r / count), round(total_g / count), round(total_b / count), round(255 * count / 9))
 
 
 def png_bytes(size):
@@ -37,22 +85,18 @@ def png_bytes(size):
     for y in range(size):
         row = bytearray([0])  # filter type 0 (none)
         for x in range(size):
-            bg, moon = coverage(x, y, size)
-            if bg == 0:
-                row += bytes((0, 0, 0, 0))
-                continue
-            blend = moon / bg                              # how much of the covered area is moon
-            colour = [round(BACKGROUND[i] * (1 - blend) + MOON[i] * blend) for i in range(3)]
-            row += bytes(colour + [round(255 * bg)])
+            colour = pixel(x, y, size)
+            row += bytes(colour) if colour else bytes((0, 0, 0, 0))
         rows.append(bytes(row))
 
     def chunk(tag, data):
         body = tag + data
-        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        return (struct.pack(">I", len(data)) + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
 
     header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)  # 8-bit RGBA
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
-            + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
 
 
 def build_ico(path):
